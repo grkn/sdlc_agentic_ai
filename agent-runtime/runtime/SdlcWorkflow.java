@@ -1,6 +1,8 @@
 package runtime;
 
 import agents.AgentRegistry;
+import artifact.ArtifactManager;
+import artifact.ArtifactStore;
 import classifier.EvidenceFailureClassifier;
 import classifier.FailureClassification;
 import classifier.FailureContext;
@@ -10,8 +12,11 @@ import domain.Action;
 import domain.AgentRuntimeState;
 import domain.EventType;
 import execution.SdlcScheduler;
+import execution.ExecutionCoordinator;
+import execution.ExecutionReservation;
 import java.util.List;
 import java.util.Map;
+import decision.ExecutionGuard;
 import negotiation.NegotiationEngine;
 import planner.SdlcPlanner;
 import policy.SdlcPolicyEngine;
@@ -25,18 +30,51 @@ public final class SdlcWorkflow {
     private final SdlcScheduler scheduler;
     private final AgentRuntime runtime;
     private final NegotiationEngine negotiations;
+    private recovery.planning.RecoveryBudget recoveryBudget;
+    private java.util.function.Function<AgentRuntimeState, recovery.RecoveryCoordinator.Advice> advice;
+
+    /** Enable change detection before each scheduler step on attached tasks. */
+    public void enableRecovery(recovery.planning.RecoveryBudget budget,
+                               java.util.function.Function<AgentRuntimeState, recovery.RecoveryCoordinator.Advice> source) {
+        recoveryBudget = java.util.Objects.requireNonNull(budget);
+        advice = java.util.Objects.requireNonNull(source);
+    }
 
     public SdlcWorkflow(EventStore store) {
         this(store, AgentRegistry.standard(), 2);
     }
 
     public SdlcWorkflow(EventStore store, AgentRegistry agents, int maxReworks) {
+        this(store, agents, maxReworks, java.time.Duration.ofMinutes(5));
+    }
+
+    public SdlcWorkflow(EventStore store, AgentRegistry agents, int maxReworks, java.time.Duration lease) {
         this.agents = agents;
         negotiations = new NegotiationEngine(store, agents);
         states = new StateManager(store);
-        scheduler = new SdlcScheduler(states, agents);
+        scheduler = new SdlcScheduler(states, agents, lease);
         runtime = new AgentRuntime(new EvidenceFailureClassifier(), new SdlcPlanner(agents),
                 new SdlcPolicyEngine(maxReworks), scheduler, states);
+    }
+
+    public ArtifactManager artifacts(ArtifactStore storage) {
+        return new ArtifactManager(states, storage);
+    }
+
+    public ExecutionReservation cancelPending(String taskId) {
+        return scheduler.cancelPending(taskId);
+    }
+
+    public recovery.RecoveryCoordinator recovery(java.util.UUID project) {
+        return new recovery.RecoveryCoordinator(states.eventStore(), project, executions(), negotiations);
+    }
+
+    public ExecutionCoordinator executions() {
+        return scheduler.executions();
+    }
+
+    public ExecutionGuard executionGuard() {
+        return states.executionGuard();
     }
 
     public NegotiationEngine negotiations() {
@@ -78,6 +116,14 @@ public final class SdlcWorkflow {
     }
 
     private AgentRuntimeState advance(AgentRuntimeState state) {
+        if (recoveryBudget != null && states.eventStore() instanceof recovery.RecoveryStore ledger) {
+            var project = ledger.projectOf(state.taskId());
+            if (project.isPresent()) {
+                var coordinator = recovery(project.get());
+                coordinator.scan(state.taskId(), advice.apply(state), recoveryBudget);
+                if (!new recovery.Hierarchy(coordinator.read()).holds(state.taskId()).isEmpty()) return state;
+            }
+        }
         var event = state.lastEvent();
         var data = event.payload();
         switch (event.type()) {

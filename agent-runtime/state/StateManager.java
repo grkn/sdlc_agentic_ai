@@ -1,6 +1,8 @@
 package state;
 
+import artifact.Artifact;
 import context.ContextManager;
+import decision.ResourceChangedEvent;
 import domain.AgentEvent;
 import domain.AgentRuntimeState;
 import domain.AgentState;
@@ -9,16 +11,28 @@ import domain.TaskIds;
 import domain.TaskStatus;
 import domain.TransitionProposal;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import decision.ExecutionGuard;
 import policy.PolicyDecision;
 
 public final class StateManager {
     private final EventStore store;
-    private final StateReducer reducer = new StateReducer();
+    private final ExecutionGuard executionGuard;
+    private static final StateReducer REDUCER = new StateReducer();
 
     public StateManager(EventStore store) {
         this.store = store;
+        this.executionGuard = new ExecutionGuard(store);
+    }
+
+    public EventStore eventStore() {
+        return store;
+    }
+
+    public ExecutionGuard executionGuard() {
+        return executionGuard;
     }
 
     public AgentRuntimeState load(String taskId) {
@@ -26,17 +40,22 @@ public final class StateManager {
     }
 
     public AgentRuntimeState load(UUID taskId) {
+        return replay(taskId, store.getEvents(taskId));
+    }
+
+    /** Project the same stream read used for an optimistic append. */
+    public static AgentRuntimeState replay(UUID taskId, List<AgentEvent> events) {
         AgentState state = AgentState.initial(taskId);
         String goal = null;
         var context = new ContextManager();
         AgentEvent last = null;
-        for (AgentEvent event : store.getEvents(taskId)) {
-            state = reducer.apply(state, event);
-            if (event.type().negotiationEvent()) {
+        for (AgentEvent event : events) {
+            state = REDUCER.apply(state, event);
+            if (event.type().negotiationEvent() || event.type() == EventType.ACTION_DECISION_BOUND) {
                 continue;
             }
             context.apply(event);
-            if (event.type() != EventType.CONTEXT_UPDATED) {
+            if (event.type() != EventType.CONTEXT_UPDATED && event.type() != EventType.ARTIFACT_STORED) {
                 last = event;
             }
             var payload = event.payload();
@@ -45,6 +64,23 @@ public final class StateManager {
             }
         }
         return new AgentRuntimeState(goal, state, context.values(), last, context.resources(), context.snapshots());
+    }
+
+    /** Derived events retain the UUID and timestamp of the source write, without advancing the stream. */
+    public List<ResourceChangedEvent> resourceChanges(String taskId) {
+        var changes = new java.util.ArrayList<ResourceChangedEvent>();
+        var context = new ContextManager(changes::add);
+        for (var event : store.getEvents(taskId)) {
+            if (!event.type().negotiationEvent() && event.type() != EventType.ACTION_DECISION_BOUND) {
+                context.apply(event);
+            }
+        }
+        return List.copyOf(changes);
+    }
+
+    public List<Artifact> artifactHistory(String taskId) {
+        return store.getEvents(taskId).stream().filter(event -> event.type() == EventType.ARTIFACT_STORED)
+                .map(Artifact::fromEvent).toList();
     }
 
     public void updateResources(AgentRuntimeState state, Map<String, Object> updates) {
@@ -67,8 +103,22 @@ public final class StateManager {
         record(state.agentState(), AgentEvent.create(state.agentState(), type, payload));
     }
 
+    public AgentState validate(AgentState state, AgentEvent event) {
+        var keys = event.payload().path("outputs").fieldNames();
+        while (keys.hasNext()) {
+            var key = keys.next();
+            if (key.startsWith("decision:")) {
+                throw new IllegalArgumentException("Decision resources are reserved for negotiations");
+            }
+            if (key.startsWith("artifact:")) {
+                throw new IllegalArgumentException("Use ArtifactManager to publish artifact resources");
+            }
+        }
+        return REDUCER.apply(state, event);
+    }
+
     public AgentState record(AgentState state, AgentEvent event) {
-        AgentState next = reducer.apply(state, event);
+        AgentState next = validate(state, event);
         store.append(event, state.version());
         return next;
     }

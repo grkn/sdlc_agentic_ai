@@ -1,10 +1,12 @@
 package context;
 
+import artifact.Artifact;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import decision.ResourceChangedEvent;
 import domain.Action;
 import domain.Agent;
 import domain.AgentEvent;
@@ -12,6 +14,7 @@ import domain.AgentRuntimeState;
 import domain.ContextAwareAgent;
 import domain.ContextDependency;
 import domain.ContextSnapshot;
+import domain.EventType;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
@@ -19,11 +22,13 @@ import java.util.AbstractMap;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /** Rebuilt from one task's ordered event stream. Resource revisions are independent of stream versions. */
 public final class ContextManager {
@@ -34,11 +39,41 @@ public final class ContextManager {
     private final Map<String, Object> values = new HashMap<>();
     private final Map<Action, ContextSnapshot> snapshots = new HashMap<>();
 
+    private final Consumer<ResourceChangedEvent> changes;
+
+    public ContextManager() {
+        this(null);
+    }
+
+    public ContextManager(Consumer<ResourceChangedEvent> changes) {
+        this.changes = changes;
+    }
+
+    private void track(AgentEvent event, ContextDependency dependency) {
+        var previous = resources.put(dependency.resourceId(), dependency);
+        if (changes != null) {
+            changes.accept(new ResourceChangedEvent(event.eventId(), dependency.resourceId(),
+                    previous == null ? 0 : previous.version(), dependency.version(), event.occurredAt()));
+        }
+    }
+
     public void apply(AgentEvent event) {
+        if (event.type() == EventType.ARTIFACT_STORED) {
+            var artifact = Artifact.fromEvent(event);
+            var ref = artifact.reference();
+            String key = Artifact.resourceId(artifact.name());
+            var prior = resources.get(key);
+            if (ref.version() != (prior == null ? 1 : prior.version() + 1)) {
+                throw new IllegalStateException("Invalid version for " + key);
+            }
+            track(event, new ContextDependency(key, ref.version(), ref.contentHash()));
+            values.put(key, artifact);
+            return;
+        }
         var payload = event.payload();
         var outputs = payload.path("outputs");
         if (outputs.isObject()) {
-            outputs.fields().forEachRemaining(field -> update(field.getKey(), field.getValue()));
+            outputs.fields().forEachRemaining(field -> update(event, field.getKey(), field.getValue()));
         }
         if (event.type().endsAction()) {
             Action action;
@@ -53,13 +88,13 @@ public final class ContextManager {
         }
     }
 
-    private void update(String key, JsonNode node) {
+    private void update(AgentEvent event, String key, JsonNode node) {
         Object value = immutableValue(node);
         String hash = hash(value);
         var previous = resources.get(key);
         if (previous == null || !previous.contentHash().equals(hash)) {
             long version = previous == null ? 1 : previous.version() + 1;
-            resources.put(key, new ContextDependency(key, version, hash));
+            track(event, new ContextDependency(key, version, hash));
             values.put(key, value);
         }
     }
@@ -77,7 +112,7 @@ public final class ContextManager {
         return JSON.convertValue(node, Object.class);
     }
 
-    private static String hash(Object value) {
+    public static String hash(Object value) {
         try {
             byte[] content = JSON.writeValueAsBytes(value);
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content));
@@ -115,6 +150,17 @@ public final class ContextManager {
         }
     }
 
+    public static List<String> changedResources(ContextSnapshot snapshot, AgentRuntimeState current) {
+        if (!snapshot.taskId().equals(current.taskId()) || snapshot.stateVersion() > current.agentState().version()) {
+            throw new IllegalArgumentException("Snapshot belongs to a different task or a future state");
+        }
+        return snapshot.dependencies().stream()
+                .filter(dep -> !current.sharedContext().containsKey(dep.resourceId())
+                        || !dep.equals(current.resources().get(dep.resourceId())))
+                .map(ContextDependency::resourceId)
+                .toList();
+    }
+
     public static boolean canReuse(ContextSnapshot snapshot, AgentRuntimeState current, Agent agent, Action action) {
         if (snapshot == null || !(agent instanceof ContextAwareAgent managed)
                 || !snapshot.taskId().equals(current.taskId()) || !agent.getName().equals(snapshot.agentId())
@@ -122,17 +168,10 @@ public final class ContextManager {
             return false;
         }
         var required = managed.dependencies(action);
-        if (required.isEmpty()) {
+        if (required.isEmpty() || !changedResources(snapshot, current).isEmpty()) {
             return false;
         }
-        var captured = new TreeSet<String>();
-        for (var dependency : snapshot.dependencies()) {
-            if (!current.sharedContext().containsKey(dependency.resourceId())
-                    || !dependency.equals(current.resources().get(dependency.resourceId()))) {
-                return false;
-            }
-            captured.add(dependency.resourceId());
-        }
+        var captured = snapshot.dependencies().stream().map(ContextDependency::resourceId).toList();
         return captured.containsAll(required);
     }
 

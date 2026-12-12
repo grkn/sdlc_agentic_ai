@@ -38,6 +38,36 @@ final class EventSchema {
             try (var sql = connection.createStatement()) {
                 // Serialize first-time installation and migration, without blocking normal event appends.
                 sql.execute("SELECT pg_advisory_xact_lock(hashtext(current_schema()), hashtext('sdlc-event-schema'))");
+                PostgresRecovery.install(sql);
+                sql.executeUpdate("CREATE SEQUENCE IF NOT EXISTS execution_fence AS BIGINT");
+                sql.executeUpdate("""
+                        CREATE TABLE IF NOT EXISTS execution_reservation (
+                            execution_id UUID PRIMARY KEY,
+                            task_id UUID NOT NULL,
+                            reservation_id UUID UNIQUE NOT NULL,
+                            idempotency_key TEXT UNIQUE NOT NULL,
+                            fencing_token BIGINT NOT NULL CHECK (fencing_token > 0),
+                            status VARCHAR(40) NOT NULL,
+                            expires_at TIMESTAMPTZ NOT NULL,
+                            payload JSONB NOT NULL
+                        )
+                        """);
+                // Upgrade the earlier combined lifecycle without inventing a cancellation request.
+                sql.executeUpdate("""
+                        UPDATE execution_reservation
+                        SET status = CASE WHEN status = 'INVALIDATED' THEN 'RELEASED' ELSE 'APPLIED_UNCOMMITTED' END,
+                            payload = payload || jsonb_build_object(
+                                'status', CASE WHEN status = 'INVALIDATED' THEN 'RELEASED' ELSE 'APPLIED_UNCOMMITTED' END,
+                                'cancellationStatus', 'NONE',
+                                'compensation', jsonb_build_object(
+                                    'status', CASE status WHEN 'COMPENSATION_REQUIRED' THEN 'REQUIRED'
+                                                          WHEN 'COMPENSATING' THEN 'RUNNING'
+                                                          WHEN 'COMPENSATED' THEN 'COMPENSATED' ELSE 'NONE' END,
+                                    'attemptId', CASE WHEN status IN ('COMPENSATING','COMPENSATED') THEN reservation_id END,
+                                    'fencingToken', CASE WHEN status IN ('COMPENSATING','COMPENSATED') THEN fencing_token ELSE 0 END,
+                                    'expiresAt', CASE WHEN status IN ('COMPENSATING','COMPENSATED') THEN payload->'expiresAt' END))
+                        WHERE status IN ('INVALIDATED','COMPENSATION_REQUIRED','COMPENSATING','COMPENSATED')
+                        """);
                 boolean hasEvents;
                 boolean hasStreams;
                 try (var tables = sql.executeQuery("""
@@ -48,6 +78,7 @@ final class EventSchema {
                     hasStreams = tables.getBoolean(2);
                 }
                 if (hasEvents && hasStreams) {
+                    DecisionProjection.install(connection);
                     return;
                 }
                 sql.executeUpdate(CREATE_EVENT);
@@ -66,6 +97,7 @@ final class EventSchema {
                         INSERT INTO agent_stream(task_id, version)
                         SELECT task_id, max(sequence) FROM agent_event GROUP BY task_id
                         """);
+                DecisionProjection.install(connection);
             }
         });
     }

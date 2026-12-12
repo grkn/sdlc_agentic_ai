@@ -1,6 +1,9 @@
 package negotiation;
 
+import domain.ContextDependency;
+import domain.ContextSnapshot;
 import java.util.List;
+import java.util.stream.Collectors;
 import java.util.Locale;
 
 import static negotiation.NegotiationMessageType.*;
@@ -64,6 +67,19 @@ final class NegotiationProtocol {
                 }
             }
             case ESCALATION -> { /* Any participant may stop the discussion for review. */ }
+        }
+    }
+
+    static void validateDependencies(NegotiationMessageType type, ContextSnapshot previous,
+                                     ContextSnapshot declaration, List<String> changed) {
+        if (declaration != null && previous != null) {
+            var keys = declaration.dependencies().stream().map(ContextDependency::resourceId).collect(Collectors.toSet());
+            if (previous.dependencies().stream().anyMatch(dep -> !keys.contains(dep.resourceId()))) {
+                throw new IllegalArgumentException("A counter-proposal cannot drop decision dependencies");
+            }
+        }
+        if (!changed.isEmpty() && (type == PROPOSAL || type == COUNTER_PROPOSAL || type == ACCEPTANCE)) {
+            throw new IllegalStateException("Proposal depends on changed resources " + changed);
         }
     }
 

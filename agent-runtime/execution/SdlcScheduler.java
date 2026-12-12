@@ -9,6 +9,7 @@ import domain.AgentRuntimeState;
 import domain.ContextAwareAgent;
 import domain.EventType;
 import domain.TransitionProposal;
+import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import state.ConcurrencyConflictException;
@@ -19,10 +20,20 @@ public final class SdlcScheduler implements AgentScheduler {
     private static final int MAX_CONFLICT_RETRIES = 2;
     private final StateManager states;
     private final AgentRegistry agents;
+    private final ExecutionCoordinator coordinator;
 
     public SdlcScheduler(StateManager states, AgentRegistry agents) {
+        this(states, agents, Duration.ofMinutes(5));
+    }
+
+    public SdlcScheduler(StateManager states, AgentRegistry agents, Duration lease) {
+        coordinator = new ExecutionCoordinator(states, lease);
         this.states = states;
         this.agents = agents;
+    }
+
+    public ExecutionCoordinator executions() {
+        return coordinator;
     }
 
     @Override
@@ -32,6 +43,7 @@ public final class SdlcScheduler implements AgentScheduler {
             throw new IllegalStateException("Stale proposal for " + proposal.taskId());
         }
         var action = Action.valueOf(proposal.action());
+        states.executionGuard().check(state, action);
         var type = action == Action.REWORK ? EventType.RETRY_REQUESTED : action.started();
         states.append(state, type, Map.of(
                 "action", proposal.action(), "agentName", proposal.agent().getName(),
@@ -44,8 +56,19 @@ public final class SdlcScheduler implements AgentScheduler {
             throw new IllegalStateException("No pending retry");
         }
         var action = Action.REWORK;
+        states.executionGuard().check(state, action);
         states.append(state, action.started(), Map.of(
                 "agentName", action.role(), "action", action.name(), "targetStatus", action.target().name()));
+    }
+
+    public ExecutionReservation cancelPending(String taskId) {
+        var state = states.load(taskId);
+        var event = state.lastEvent();
+        if (event == null || !event.type().startsAction()) {
+            throw new IllegalStateException("No pending execution");
+        }
+        var action = Action.valueOf(event.payload().required("action").asText());
+        return coordinator.cancelPending(state, agents.forAction(action), action);
     }
 
     public void executePending(AgentRuntimeState state) {
@@ -63,10 +86,25 @@ public final class SdlcScheduler implements AgentScheduler {
                 || (!legacyTarget && !action.target().name().equals(target))) {
             throw new IllegalStateException("Invalid scheduled role or target");
         }
+        var claim = coordinator.start(coordinator.reserve(state, action, agent));
+        if (agent instanceof ExternalAgent external) {
+            coordinator.dispatch(claim, state, external);
+            return;
+        }
+        try {
+            executeLocal(state, agent, action, claim);
+        } catch (RuntimeException failure) {
+            coordinator.abandon(claim, ExecutionStatus.RELEASED, failure);
+            throw failure;
+        }
+    }
+
+    private void executeLocal(AgentRuntimeState state, Agent agent, Action action, ExecutionReservation claim) {
+        var event = state.lastEvent();
         var result = execute(state, agent, action);
         for (int attempt = 0; ; attempt++) {
             try {
-                states.record(state.agentState(), result);
+                coordinator.finish(claim, state, result);
                 return;
             } catch (ConcurrencyConflictException conflict) {
                 if (attempt >= MAX_CONFLICT_RETRIES || !(agent instanceof ContextAwareAgent)) {
@@ -77,6 +115,7 @@ public final class SdlcScheduler implements AgentScheduler {
                         || outputsChanged(result, state, latest)) {
                     throw conflict;
                 }
+                coordinator.checkRetry(claim, latest);
                 var snapshot = ContextManager.readSnapshot(result).orElse(null);
                 if (ContextManager.canReuse(snapshot, latest, agent, action)) {
                     // Keep the original execution and input snapshot. Only the append sequence changes.

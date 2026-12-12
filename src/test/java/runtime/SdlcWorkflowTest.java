@@ -5,6 +5,8 @@ import agents.ArchitectAgent;
 import agents.DeveloperAgent;
 import agents.ProductOwnerAgent;
 import agents.TesterAgent;
+import artifact.ArtifactType;
+import artifact.LocalArtifactStore;
 import classifier.EvidenceFailureClassifier;
 import classifier.FailureContext;
 import classifier.FailureType;
@@ -19,20 +21,36 @@ import domain.TaskIds;
 import domain.AgentResult;
 import domain.TaskStatus;
 import domain.TransitionProposal;
+import decision.DecisionProvenance;
+import execution.ExternalAgent;
+import execution.ExecutionPrecondition;
+import execution.ExecutionStatus;
+import execution.CompensationStatus;
+import execution.StopOutcome;
+import execution.CancellationStatus;
+import execution.ReconciliationService;
 import execution.SdlcScheduler;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import decision.DecisionStatus;
+import decision.DecisionDependencyGraph;
+import decision.DependencyType;
 import negotiation.NegotiationEngine;
 import negotiation.NegotiationMessage;
 import negotiation.NegotiationMessageType;
@@ -79,6 +97,195 @@ class SdlcWorkflowTest {
     void closeConnections() throws SQLException {
         for (var connection : connections) {
             connection.close();
+        }
+    }
+
+    @Test
+    void projectJournalSurvivesReconnectAndFencesOtherWorkers() throws Exception {
+        var store = openStore();
+        var project = UUID.randomUUID();
+        var workflow = UUID.randomUUID();
+        var cause = UUID.randomUUID();
+        var name = "recovery-pg";
+        var flow = new SdlcWorkflow(store);
+        flow.create(name,90,10,false);
+        var coordinator = flow.recovery(project);
+        coordinator.write(project, j -> {
+            var h = new recovery.Hierarchy(j);
+            h.create(project, recovery.Hierarchy.Scope.PROJECT, null, "Example");
+            h.create(workflow, recovery.Hierarchy.Scope.WORKFLOW, project, "Orders");
+            return project;
+        });
+        coordinator.attach(workflow,name);
+        var pending = flow.step(name);
+        var restarted = new SdlcWorkflow(openStore());
+        var concurrent = restarted.recovery(project).read();
+        new recovery.Hierarchy(concurrent).suspend(workflow,UUID.randomUUID());
+        coordinator.write(cause, j -> {
+            new recovery.Hierarchy(j).suspend(project,cause);
+            return cause;
+        });
+        assertThrows(state.ConcurrencyConflictException.class,concurrent::commit);
+        assertThrows(IllegalStateException.class, () -> restarted.step(name));
+        assertEquals(pending,restarted.load(name));
+        restarted.recovery(project).write(cause, j -> {
+            new recovery.Hierarchy(j).approve(project,cause,"owner","reviewed");
+            return cause;
+        });
+        restarted.step(name);
+        var guard = flow.executions().reservation(pending.lastEvent().eventId()).guard();
+        assertEquals(3,guard.projectFence());
+        assertEquals(1,guard.workflowFence());
+        var budget = new recovery.planning.RecoveryBudget(4,1,1,100,java.time.Duration.ofMinutes(2));
+        new StateManager(store).updateResources(flow.load(name),Map.of("first",99));
+        var incident = coordinator.scan(pending.taskId(),recovery.RecoveryCoordinator.Advice.defaults(),budget).getFirst();
+        var plan = restarted.recovery(project).read().require(incident.plan(),recovery.planning.RecoveryPlan.class);
+        assertEquals(budget,plan.budget());
+        assertEquals(1,plan.ready(Instant.now()).size());
+    }
+
+    @Test
+    void legacyCompensatedReceiptIsMigratedOnce() throws Exception {
+        try (var conn = postgres.getPostgresDatabase().getConnection(); var sql = conn.createStatement()) {
+            sql.execute("CREATE SCHEMA lifecycle_legacy");
+            sql.execute("SET search_path TO lifecycle_legacy");
+            var workflow = new SdlcWorkflow(new PostgreSqlEventStore(conn));
+            workflow.create("lifecycle", 90, 10, false);
+            var id = workflow.step("lifecycle").lastEvent().eventId();
+            workflow.step("lifecycle");
+            assertEquals(1, sql.executeUpdate("""
+                    UPDATE execution_reservation SET status = 'COMPENSATED',
+                        payload = (payload - 'compensation' - 'cancellationStatus')
+                            || jsonb_build_object('status', 'COMPENSATED', 'external', true)
+                    """));
+            var migrated = new PostgreSqlEventStore(conn).reservation(id).orElseThrow();
+            assertEquals(ExecutionStatus.APPLIED_UNCOMMITTED, migrated.status());
+            assertEquals(CompensationStatus.COMPENSATED, migrated.compensation().status());
+            assertEquals(CancellationStatus.NONE, migrated.cancellationStatus());
+            assertEquals(migrated, new PostgreSqlEventStore(conn).reservation(id).orElseThrow());
+        }
+    }
+
+    @Test
+    void onlyOnePostgresWorkerDispatchesAndTheDestinationReceivesTheAcceptedDecision() throws Exception {
+        String task = "leased-external";
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var received = new java.util.concurrent.atomic.AtomicReference<ExecutionPrecondition>();
+        ExternalAgent owner = new ExternalAgent() {
+            public String getName() { return "Product Owner"; }
+            public AgentResult execute(AgentContext context, ExecutionPrecondition condition) {
+                calls.incrementAndGet();
+                received.set(condition);
+                entered.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                return new ProductOwnerAgent().execute(context);
+            }
+        };
+        var architect = new ArchitectAgent();
+        var tester = new TesterAgent();
+        var agents = new AgentRegistry(owner, architect, new DeveloperAgent(), tester);
+        var first = new SdlcWorkflow(openStore(), agents, 2);
+        var second = new SdlcWorkflow(openStore(), agents, 2);
+        first.create(task, 90, 10, false);
+        var parent = UUID.randomUUID();
+        var child = UUID.randomUUID();
+        var negotiation = first.negotiations();
+        for (var id : List.of(parent, child)) {
+            var sessionId = UUID.randomUUID();
+            var proposal = new NegotiationMessage(UUID.randomUUID(), sessionId, architect.getName(), id,
+                    NegotiationMessageType.PROPOSAL, "Define contract", List.of("spec:1"), 1, Instant.now());
+            var resource = id.equals(parent) ? "first" : DecisionDependencyGraph.key(parent);
+            negotiation.submit(first.load(task), architect, proposal, Map.of(resource, DependencyType.HARD),
+                    new DecisionProvenance.Generation("example-model", "prompt-7", "policy-3"));
+            second.negotiations().submit(task, tester, new NegotiationMessage(UUID.randomUUID(), sessionId,
+                    tester.getName(), id, NegotiationMessageType.ACCEPTANCE, "Verified",
+                    List.of("spec:1", "test:2"), 1, Instant.now()));
+            var provenance = negotiation.graph(task).require(id).provenance();
+            assertEquals(id, provenance.decisionId());
+            assertEquals(sessionId, provenance.negotiationId());
+            assertEquals(proposal.messageId(), provenance.contextSnapshotId());
+            assertEquals(List.of("spec:1", "test:2"), provenance.evidenceReferences());
+            assertEquals(id.equals(parent) ? List.of() : List.of(parent), provenance.parentDecisionIds());
+            assertEquals("example-model", provenance.modelId());
+            assertEquals("prompt-7", provenance.promptVersion());
+            assertEquals("policy-3", provenance.policyVersion());
+        }
+        first.executionGuard().bind(task, Action.DEFINE_REQUIREMENT, child);
+        var pending = first.step(task);
+        var execution = pending.lastEvent().eventId();
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var future = pool.submit(() -> first.step(task));
+            try {
+                assertTrue(entered.await(10, TimeUnit.SECONDS));
+                assertEquals(ExecutionStatus.RUNNING, second.executions().reservation(execution).status());
+                assertThrows(IllegalStateException.class, () -> second.step(task));
+            } finally {
+                release.countDown();
+            }
+            assertEquals(TaskStatus.REQUIREMENTS_READY, future.get(10, TimeUnit.SECONDS).agentState().status());
+        }
+        var receipt = new SdlcWorkflow(openStore()).executions().reservation(execution);
+        assertEquals(ExecutionStatus.SUCCEEDED, receipt.status());
+        assertEquals(1, calls.get());
+        assertEquals(child, received.get().decisionId());
+        assertEquals(negotiation.graph(task).require(child).reference().version(), received.get().expectedDecisionVersion());
+        assertEquals(receipt.precondition(), received.get());
+        assertEquals(2, receipt.dependencies().size());
+        assertEquals("first", receipt.dependencies().getLast().dependencyId());
+
+        var writer = new StateManager(openStore());
+        writer.updateResources(writer.load(task), Map.of("first", 91));
+        assertEquals(DecisionStatus.STALE, negotiation.decisionValidity(task, child));
+        assertEquals(receipt, second.executions().reservation(execution));
+        assertEquals(StopOutcome.REVIEW_EFFECT, second.executions().revalidate(execution));
+        assertEquals(CancellationStatus.NONE, receipt.cancellationStatus());
+        assertEquals(CompensationStatus.NONE, receipt.compensation().status());
+        first.executions().requestCompensation(execution);
+        second.executions().compensate(execution, (claim, key) -> {
+            assertTrue(claim.compensation().fencingToken() > receipt.fencingToken());
+            assertEquals(receipt.reservationId(), claim.reservationId());
+        });
+        var restored = new SdlcWorkflow(openStore()).executions().reservation(execution);
+        assertEquals(ExecutionStatus.SUCCEEDED, restored.status());
+        assertEquals(CompensationStatus.COMPENSATED, restored.compensation().status());
+        assertEquals(CancellationStatus.NONE, restored.cancellationStatus());
+        assertEquals(DecisionStatus.STALE, negotiation.decisionValidity(task, child));
+    }
+
+    @Test
+    void failedExternalResultInsertRollsBackTheSuccessReceipt() throws Exception {
+        var conn = postgres.getPostgresDatabase().getConnection();
+        connections.add(conn);
+        try (var sql = conn.createStatement()) {
+            sql.execute("CREATE SCHEMA reservation_rollback");
+            sql.execute("SET search_path TO reservation_rollback");
+            var store = new PostgreSqlEventStore(conn);
+            sql.execute("ALTER TABLE agent_event ADD CHECK (event_type <> 'REQUIREMENT_DEFINED')");
+            ExternalAgent owner = new ExternalAgent() {
+                public String getName() { return "Product Owner"; }
+                public AgentResult execute(AgentContext ctx, ExecutionPrecondition precondition) {
+                    return new ProductOwnerAgent().execute(ctx);
+                }
+            };
+            var workflow = new SdlcWorkflow(store, new AgentRegistry(owner, new ArchitectAgent(),
+                    new DeveloperAgent(), new TesterAgent()), 2);
+            workflow.create("rollback-claim", 90, 10, false);
+            var pending = workflow.step("rollback-claim");
+            assertThrows(IllegalStateException.class, () -> workflow.step("rollback-claim"));
+            assertEquals(pending, workflow.load("rollback-claim"));
+            var id = pending.lastEvent().eventId();
+            assertEquals(ExecutionStatus.UNKNOWN, workflow.executions().reservation(id).status());
+            assertThrows(IllegalStateException.class, () -> workflow.executions().reconcile(id,
+                    claim -> new ReconciliationService.Observation(ReconciliationService.Outcome.APPLIED,
+                            new AgentResult(TaskStatus.REQUIREMENTS_READY, "Recovered"))));
+            assertEquals(ExecutionStatus.RECONCILIATION_REQUIRED, workflow.executions().reservation(id).status());
+            assertEquals(2, version(conn, pending.taskId()));
         }
     }
 
@@ -210,6 +417,142 @@ class SdlcWorkflowTest {
                 delegate.append(event, expectedVersion);
             }
         };
+    }
+
+    @Test
+    void recursiveProjectionMatchesReplayAndBackfillsExistingStreams() throws Exception {
+        var store = openStore();
+        var agents = AgentRegistry.standard();
+        var workflow = new SdlcWorkflow(store, agents, 2);
+        var engine = workflow.negotiations();
+        var author = agents.forAction(Action.DESIGN);
+        var voter = agents.forAction(Action.TEST);
+        var root = UUID.randomUUID();
+        var middle = UUID.randomUUID();
+        var leaf = UUID.randomUUID();
+        for (String task : List.of("impact-a", "impact-b")) {
+            workflow.create(task, 10, 20, false);
+            for (UUID id : List.of(root, middle, leaf)) {
+                var negotiation = UUID.randomUUID();
+                String input = id.equals(root) ? "first" : DecisionDependencyGraph.key(id.equals(middle) ? root : middle);
+                var proposal = new NegotiationMessage(UUID.randomUUID(), negotiation, author.getName(), id,
+                        NegotiationMessageType.PROPOSAL, "Use the decision", List.of(), 1, Instant.now());
+                engine.submit(workflow.load(task), author, proposal,
+                        Map.of(input, id.equals(root) ? DependencyType.SEMANTIC : DependencyType.HARD));
+                engine.submit(task, voter, new NegotiationMessage(UUID.randomUUID(), negotiation, voter.getName(),
+                        id, NegotiationMessageType.ACCEPTANCE, "Confirmed", List.of(), 1, Instant.now()));
+                if (task.equals("impact-b")) {
+                    break;
+                }
+            }
+        }
+        var graph = engine.graph("impact-a");
+        assertEquals(DependencyType.SEMANTIC, graph.require(root).dependencies().getFirst().dependencyType());
+        assertEquals(Set.of(root, middle, leaf), graph.findAffectedDecisions("first"));
+        assertEquals(graph.findAffectedDecisions("first"), engine.impactAnalyzer("impact-a").findAffectedDecisions("first"));
+        assertEquals(Set.of(root), engine.impactAnalyzer("impact-b").findAffectedDecisions("first"));
+
+        try (var conn = postgres.getPostgresDatabase().getConnection(); var sql = conn.createStatement()) {
+            sql.execute("CREATE SCHEMA impact_migration");
+            sql.execute("CREATE TABLE impact_migration.agent_event AS SELECT * FROM agent_event");
+            sql.execute("CREATE TABLE impact_migration.agent_stream AS SELECT * FROM agent_stream");
+            sql.execute("SET search_path TO impact_migration");
+            var upgraded = new PostgreSqlEventStore(conn);
+            assertEquals(Set.of(root, middle, leaf), upgraded.impactAnalyzer("impact-a").findAffectedDecisions("first"));
+            try (var rows = sql.executeQuery("SELECT count(*) FROM decision_dependency WHERE dependency_type='SEMANTIC'")) {
+                rows.next();
+                assertEquals(2, rows.getInt(1));
+            }
+            // Force a projection error and verify that the vote and version update roll back together.
+            sql.execute("ALTER TABLE decision_dependency ADD CHECK (dependency_id <> 'second') NOT VALID");
+            var worker = new SdlcWorkflow(upgraded, agents, 2);
+            var id = UUID.randomUUID();
+            var negotiation = UUID.randomUUID();
+            worker.negotiations().submit(worker.load("impact-a"), author, new NegotiationMessage(UUID.randomUUID(),
+                    negotiation, author.getName(), id, NegotiationMessageType.PROPOSAL, "Try second", List.of(), 1,
+                    Instant.now()), Set.of("second"));
+            var before = upgraded.getEvents("impact-a");
+            var vote = new NegotiationMessage(UUID.randomUUID(), negotiation, voter.getName(), id,
+                    NegotiationMessageType.ACCEPTANCE, "Reviewed", List.of(), 1, Instant.now());
+            assertThrows(IllegalStateException.class, () -> worker.negotiations().submit("impact-a", voter, vote));
+            assertEquals(before, upgraded.getEvents("impact-a"));
+            assertEquals(before.size(), version(conn, TaskIds.from("impact-a")));
+        }
+    }
+
+    @Test
+    void acceptedNegotiationTracksArtifactRevisionsAcrossPostgresConnections() throws Exception {
+        String task = "decision-replay";
+        var store = openStore();
+        var agents = AgentRegistry.standard();
+        var workflow = new SdlcWorkflow(store, agents, 2);
+        workflow.create(task, 90, 10, false);
+        var pending = workflow.step(task);
+        var objects = new LocalArtifactStore(directory.resolve("decision-artifacts"));
+        var artifacts = workflow.artifacts(objects);
+        artifacts.save(task, "contract", ArtifactType.DOCUMENT, "application/json",
+                new ByteArrayInputStream(new byte[] { '1' }));
+        var architect = agents.forAction(Action.DESIGN);
+        var tester = agents.forAction(Action.TEST);
+        var negotiationId = UUID.randomUUID();
+        var decisionId = UUID.randomUUID();
+        var proposal = new NegotiationMessage(UUID.randomUUID(), negotiationId, architect.getName(), decisionId,
+                NegotiationMessageType.PROPOSAL, "Use the current contract", List.of(), 1, Instant.now());
+        var vote = new NegotiationMessage(UUID.randomUUID(), negotiationId, tester.getName(), decisionId,
+                NegotiationMessageType.ACCEPTANCE, "Contract verified", List.of(), 1, Instant.now());
+        workflow.negotiations().submit(workflow.load(task), architect, proposal, Set.of("artifact:contract", "first"));
+        var reviewer = new NegotiationEngine(openStore(), agents);
+        var accepted = reviewer.submit(task, tester, vote);
+        assertTrue(accepted.canReuseDecision());
+        workflow.executionGuard().bind(task, Action.DEFINE_REQUIREMENT, decisionId);
+
+        artifacts.save(task, "ui", ArtifactType.SOURCE_CODE, "text/plain", new ByteArrayInputStream(new byte[] { 'a' }));
+        assertEquals(DecisionStatus.VALID, reviewer.decisionValidity(task, decisionId));
+        artifacts.save(task, "contract", ArtifactType.DOCUMENT, "application/json",
+                new ByteArrayInputStream(new byte[] { '2' }));
+        var reopened = new SdlcWorkflow(openStore());
+        var history = store.getEvents(task);
+        var invalid = reopened.negotiations().session(task, negotiationId);
+        assertEquals(NegotiationSession.Status.ACCEPTED, invalid.status());
+        assertEquals(DecisionStatus.INVALIDATED, invalid.decisionValidity());
+        assertEquals(List.of("artifact:contract"), invalid.changedResources());
+        assertEquals(accepted.decisionSnapshot(), invalid.decisionSnapshot());
+        assertEquals(pending.lastEvent(), reopened.load(task).lastEvent());
+        assertThrows(IllegalStateException.class, () -> reopened.step(task));
+        assertEquals(history, store.getEvents(task));
+    }
+
+    @Test
+    void postgresReplaysLargeArtifactMetadataWithoutTheBody() throws Exception {
+        var store = openStore();
+        var workflow = new SdlcWorkflow(store);
+        workflow.create("artifact-replay", 90, 10, false);
+        var root = directory.resolve("objects");
+        var artifacts = workflow.artifacts(new LocalArtifactStore(root));
+        var input = directory.resolve("output.txt");
+        var block = "private LLM response".repeat(4096).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (var output = Files.newOutputStream(input)) {
+            for (int i = 0; i < 128; i++) {
+                output.write(block);
+            }
+        }
+        try (var source = Files.newInputStream(input)) {
+            var saved = artifacts.save("artifact-replay", "response", ArtifactType.LLM_OUTPUT, "text/plain", source);
+            assertEquals(10 * 1024 * 1024, saved.reference().size());
+        }
+        var event = store.getEvents("artifact-replay").getLast();
+        assertEquals(EventType.ARTIFACT_STORED, event.type());
+        assertTrue(event.payload().toString().length() < 1024);
+        assertFalse(event.payload().toString().contains("private LLM response"));
+        var fresh = new SdlcWorkflow(openStore());
+        var restored = fresh.artifacts(new LocalArtifactStore(root));
+        assertEquals(artifacts.history("artifact-replay"), restored.history("artifact-replay"));
+        var output = directory.resolve("restored.txt");
+        try (var destination = Files.newOutputStream(output)) {
+            restored.download("artifact-replay", "response", 1, destination);
+        }
+        assertEquals(-1, Files.mismatch(input, output));
+        assertEquals(EventType.TEST_PASSED, fresh.run("artifact-replay").lastEvent().type());
     }
 
     @Test

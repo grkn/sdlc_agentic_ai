@@ -2,7 +2,9 @@ package negotiation;
 
 import agents.AgentRegistry;
 import agents.ArchitectAgent;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import domain.Action;
+import domain.AgentEvent;
 import domain.Agent;
 import domain.EventType;
 import java.time.Clock;
@@ -11,13 +13,17 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import runtime.SdlcWorkflow;
 import state.InMemoryEventStore;
+import state.StateManager;
 
 import static negotiation.ConflictResolver.Cause.*;
+import static decision.DecisionStatus.*;
 import static negotiation.NegotiationMessageType.*;
 import static negotiation.NegotiationSession.Status.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -52,6 +58,8 @@ class NegotiationEngineTest {
         var fresh = new SdlcWorkflow(store, agents, 2);
         var accepted = fresh.negotiations().submit(TASK, architect, message(architect, ACCEPTANCE, 2, "Agreed"));
         assertEquals(ACCEPTED, accepted.status());
+        assertEquals(UNVERIFIED, accepted.decisionValidity());
+        assertFalse(accepted.canReuseDecision());
         assertEquals(5, accepted.messages().size());
         assertEquals(accepted, engine.session(TASK, id));
         assertThrows(UnsupportedOperationException.class, () -> accepted.messages().clear());
@@ -65,6 +73,126 @@ class NegotiationEngineTest {
     }
 
     @Test
+    void legacyAcceptedEventsWithoutSnapshotFieldsAreUnverified() {
+        engine.submit(TASK, architect, message(architect, PROPOSAL, 1, "Original"));
+        engine.submit(TASK, tester, message(tester, ACCEPTANCE, 1, "Reviewed"));
+        var legacy = new InMemoryEventStore();
+        for (var event : store.getEvents(TASK)) {
+            var data = (ObjectNode) event.payload();
+            data.remove("decisionSnapshot");
+            legacy.append(new AgentEvent(event.eventId(), event.taskId(), event.sequence(), event.type(),
+                    event.schemaVersion(), event.occurredAt(), data));
+        }
+        var restored = new NegotiationEngine(legacy, agents).session(TASK, id);
+        assertEquals(ACCEPTED, restored.status());
+        assertEquals(UNVERIFIED, restored.decisionValidity());
+        assertFalse(restored.canReuseDecision());
+    }
+
+    @Test
+    void counterProposalInheritsDependenciesUnlessExplicitlyRefreshed() {
+        var proposal = message(architect, PROPOSAL, 1, "Original");
+        var opening = engine.submit(workflow.load(TASK), architect, proposal, Set.of("first"));
+        engine.submit(TASK, tester, message(tester, COUNTER_PROPOSAL, 2, "Revised"));
+        var accepted = engine.submit(TASK, architect, message(architect, ACCEPTANCE, 2, "Agreed"));
+        assertEquals(opening.decisionSnapshot(), accepted.decisionSnapshot());
+        assertEquals(VALID, accepted.decisionValidity());
+        new StateManager(store).updateResources(workflow.load(TASK), Map.of("first", 92));
+        assertEquals(INVALIDATED, engine.decisionValidity(TASK, decision));
+    }
+
+    @Test
+    void acceptedHistorySurvivesInvalidationAndRestoringOldContent() {
+        var states = new StateManager(store);
+        var original = workflow.load(TASK);
+        var proposal = message(architect, PROPOSAL, 1, "Use both line items");
+        var opening = engine.submit(original, architect, proposal, Set.of("first", "second"));
+        assertEquals(NOT_APPLICABLE, opening.decisionValidity());
+        assertEquals(opening, engine.submit(workflow.load(TASK), architect, proposal, Set.of("second", "first")));
+        assertThrows(IllegalArgumentException.class, () -> engine.submit(original, architect, proposal, Set.of("first")));
+        var vote = message(tester, ACCEPTANCE, 1, "Both are covered");
+        var accepted = engine.submit(TASK, tester, vote);
+        assertTrue(accepted.canReuseDecision());
+        assertEquals(VALID, engine.decisionValidity(TASK, decision));
+
+        states.updateResources(workflow.load(TASK), Map.of("frontend", "changed", "first", 90));
+        assertEquals(accepted, engine.session(TASK, id));
+        states.updateResources(workflow.load(TASK), Map.of("first", 95));
+        var invalid = engine.session(TASK, id);
+        assertEquals(ACCEPTED, invalid.status());
+        assertEquals(INVALIDATED, invalid.decisionValidity());
+        assertFalse(invalid.canReuseDecision());
+        assertEquals(List.of("first"), invalid.changedResources());
+        assertEquals(accepted.messages(), invalid.messages());
+        assertEquals(accepted.tokensUsed(), invalid.tokensUsed());
+        assertEquals(accepted.decisionSnapshot(), invalid.decisionSnapshot());
+
+        states.updateResources(workflow.load(TASK), Map.of("first", 90));
+        var beforeReads = store.getEvents(TASK);
+        var restarted = new NegotiationEngine(store, agents);
+        assertEquals(INVALIDATED, restarted.decisionValidity(TASK, decision));
+        assertEquals(invalid, restarted.submit(TASK, tester, vote));
+        assertEquals(beforeReads, store.getEvents(TASK));
+        workflow.create("unrelated", 90, 10, false);
+        assertThrows(IllegalArgumentException.class, () -> engine.decisionValidity("unrelated", decision));
+    }
+
+    @Test
+    void changedInputsRequireAFreshCounterProposalBeforeVoting() {
+        var opening = message(architect, PROPOSAL, 1, "Original calculation");
+        engine.submit(workflow.load(TASK), architect, opening, Set.of("first"));
+        new StateManager(store).updateResources(workflow.load(TASK), Map.of("first", 91));
+        var current = workflow.load(TASK);
+        var approval = message(tester, ACCEPTANCE, 1, "Too late");
+        assertThrows(IllegalStateException.class, () -> engine.submit(TASK, tester, approval));
+        var revised = message(developer, COUNTER_PROPOSAL, 2, "Include the new price");
+        assertThrows(IllegalStateException.class, () -> engine.submit(TASK, developer, revised));
+        assertThrows(IllegalArgumentException.class, () -> engine.submit(current, developer, revised, Set.of("second")));
+        var second = engine.submit(current, developer, revised, Set.of("first", "second"));
+        assertTrue(second.changedResources().isEmpty());
+        assertEquals(2, second.messages().size());
+        var accepted = engine.submit(TASK, tester, message(tester, ACCEPTANCE, 2, "Now correct"));
+        assertEquals(VALID, accepted.decisionValidity());
+        assertEquals(revised.messageId(), accepted.decisionSnapshot().contextId());
+        new StateManager(store).updateResources(workflow.load(TASK), Map.of("second", 20));
+        assertEquals(List.of("second"), engine.session(TASK, id).changedResources());
+    }
+
+    @Test
+    void invalidDeclarationsAndStaleProposalsNeverReachTheLog() {
+        var proposal = message(architect, PROPOSAL, 1, "Use the original input");
+        var state = workflow.load(TASK);
+        assertThrows(IllegalArgumentException.class, () -> engine.submit(state, architect, proposal, Set.of()));
+        assertThrows(IllegalArgumentException.class, () -> engine.submit(state, architect, proposal, Set.of("missing")));
+        assertThrows(SecurityException.class, () -> engine.submit(state, developer, proposal, Set.of("first")));
+        new StateManager(store).updateResources(state, Map.of("first", 95));
+        assertThrows(IllegalStateException.class, () -> engine.submit(state, architect, proposal, Set.of("first")));
+        assertEquals(2, store.getEvents(TASK).size());
+        var fresh = workflow.load(TASK);
+        engine.submit(fresh, architect, proposal, Set.of("first"));
+        var vote = message(tester, ACCEPTANCE, 1, "Approval");
+        assertThrows(IllegalArgumentException.class, () -> engine.submit(fresh, tester, vote, Set.of("second")));
+    }
+
+    @Test
+    void concurrentChangeBetweenVoteAndCommitCannotCertifyAStaleProposal() {
+        engine.submit(workflow.load(TASK), architect, message(architect, PROPOSAL, 1, "Check the amount"), Set.of("first"));
+        ConsensusStrategy racingConsensus = votes -> {
+            new StateManager(store).updateResources(workflow.load(TASK), Map.of("first", 100));
+            return true;
+        };
+        var contender = new NegotiationEngine(store, agents, NegotiationBudget.DEFAULT, racingConsensus,
+                (agent, msg) -> true, (session, cause) -> ESCALATED, msg -> 1, Clock.systemUTC());
+        var vote = message(tester, ACCEPTANCE, 1, "Looks correct");
+        assertThrows(IllegalStateException.class, () -> contender.submit(TASK, tester, vote));
+        var current = engine.session(TASK, id);
+        assertEquals(OPEN, current.status());
+        assertEquals(1, current.messages().size());
+        assertEquals(List.of("first"), current.changedResources());
+        assertEquals(3, store.getEvents(TASK).size());
+    }
+
+    @Test
     void idempotentRetriesCannotChangeContentOrReopenADecision() {
         var proposal = message(architect, PROPOSAL, 1, "Use checked addition");
         var first = engine.submit(TASK, architect, proposal);
@@ -75,6 +203,7 @@ class NegotiationEngineTest {
         var rejection = message(owner, REJECTION, 1, "Does not meet requirements");
         var closed = engine.submit(TASK, owner, rejection);
         assertEquals(REJECTED, closed.status());
+        assertEquals(NOT_APPLICABLE, closed.decisionValidity());
         assertEquals(closed, engine.submit(TASK, owner, rejection));
         assertEquals(closed, engine.submit(TASK, architect, proposal));
         var restart = new NegotiationMessage(UUID.randomUUID(), UUID.randomUUID(), architect.getName(),

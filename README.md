@@ -4,17 +4,25 @@ SDLC Agent Runtime coordinates four agents through a software development task. 
 
 The project is a **Java 21 modular monolith** packaged as one executable JAR. Embedded PostgreSQL stores the event history so a later process can resume the task. The demo uses deterministic Java agents and a two-item calculation to exercise the full workflow.
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Agent workflow](#agent-workflow) · [Implementation status](#implementation-status) · [Verification](#verification)
+[Quick start](#quick-start) · [Architecture](#architecture) · [Agent workflow](#agent-workflow) · [Adaptive recovery](#adaptive-recovery) · [Implementation status](#implementation-status) · [Verification](#verification)
 
 ## Project overview
 
-The demo starts with a simple requirement. The total of 90 and 10 must be 100. The first implementation returns 90. The runtime compares the requirement, the design and the test result, then sends the task back to the Developer. The Tester runs again and confirms the corrected result.
+**What runs today.** The command-line demo takes a task through all four roles. The requirement says 90 plus 10 must equal 100, but the first implementation returns 90. The runtime compares the requirement, design and test evidence, classifies the failure as an implementation error and checks the retry policy. The Developer corrects the calculation and the Tester confirms 100. The task completes after 15 events and one retry. You can stop and restart the process between steps.
 
-Three mechanisms let the runtime handle changes during a task.
+**What the Java API adds.** Applications can organize tasks into workflows and projects, track the inputs behind decisions, and plan recovery when an input changes.
 
-- **[Event sourcing](#event-history-and-recovery)** records each step so the runtime can reconstruct the task after a restart.
-- **[Resource versions](#resource-versions-and-cognitive-retries)** tell the runtime whether a decision still holds when another agent changes shared data.
-- **[Structured negotiation](#structured-negotiation)** gives agents an optional way to challenge a proposal, provide evidence and reach a decision within a budget.
+| Capability | What it lets you do |
+| --- | --- |
+| [State and history](#event-history-and-recovery) | Rebuild task state from PostgreSQL events, detect concurrent writes and inspect independent project, workflow and recovery histories. |
+| [Decisions and negotiation](#structured-negotiation) | Trace a decision to its inputs, evidence and participants. Bind an execution to several decisions, identify affected work and invite the relevant agents to reconsider a decision. |
+| [Context](#resource-versions-and-cognitive-retries) and [artifacts](#artifact-storage) | Reuse results when tracked inputs still match. Store versioned code, documents and model output locally or in MinIO. |
+| [Execution safety](#execution-reservations-and-external-effects) | Track decision validity, cancellation and compensation independently. Verify uncertain external effects before retrying. |
+| [Adaptive recovery](#adaptive-recovery) | Assess impact across tasks and workflows, suspend critical work and build a versioned recovery plan. Independent branches can run in parallel while another branch waits for review. |
+
+For example, if an API contract changes, the runtime can trace which executions consumed it. A negotiated `KEEP` decision for a verified artifact revision stops propagation along that path. A consumer with another invalid dependency still needs review.
+
+**Integration boundary.** The demo runs without an LLM. A host application supplies model and tool adapters, negotiation messages and human approvals. Recovery scans can run before scheduler steps when enabled. Idle projects need a host timer. See [implementation status](#implementation-status) for the remaining work.
 
 ## Quick start
 
@@ -83,7 +91,11 @@ All modules run in the same process. The runtime coordinates work through Java i
 | [policy](agent-runtime/policy/) | Checks permissions, action order, state version and rework limits. |
 | [execution](agent-runtime/execution/) | Schedules approved work, executes agents and handles conflicting result writes. |
 | [state](agent-runtime/state/) | Appends events and rebuilds task state by replaying them in order. |
+| [artifact](agent-runtime/artifact/) | Stores large outputs locally or in MinIO and publishes versioned references. |
 | [context](agent-runtime/context/) | Tracks resource versions and checks whether prior decisions remain valid. |
+| [decision](agent-runtime/decision/) | Tracks decision provenance and dependencies, analyzes change impact, validates decisions and guards execution. |
+| [recovery](agent-runtime/recovery/) | Owns project and workflow controls, impact assessment, scoped decisions, recovery plans and their execution receipts. |
+| [sideeffect](agent-runtime/sideeffect/) | Tracks individual operations, evidence, reconciliation and compensation order. |
 | [negotiation](agent-runtime/negotiation/) | Validates messages, enforces budgets and records consensus or escalation. |
 
 ## Agent workflow
@@ -165,11 +177,74 @@ Recommended agent: Developer
 
 Both `TEST_FAILED` and `TEST_PASSED` retain `Tester` as the current agent. A failed test sets `FAILED`, and a passing test sets `COMPLETED`. Each approved retry assigns `Developer`, moves the task to `RETRY_PENDING`, and increments `retryCount` once. Starting the Developer after that request keeps the same count. For older streams without explicit retry requests, replay counts the start of each rework attempt.
 
+## Artifact storage
+
+Use the [ArtifactManager](agent-runtime/artifact/ArtifactManager.java) or the CLI to store large outputs. The default [LocalArtifactStore](agent-runtime/artifact/LocalArtifactStore.java) writes to `data/artifacts`. Set `ARTIFACT_DIR` to choose a different directory. The PostgreSQL location and artifact directory are independent. Keep both when moving or backing up a project.
+
+### Store and retrieve a document
+
+Run this example after the quick start. Each run creates a fresh task and a new destination file. The CLI refuses to overwrite an existing destination.
+
+```powershell
+$env:ARTIFACT_STORE = 'local'
+$task = [guid]::NewGuid().ToString()
+& $java -jar $jar create $task 90 10
+& $java -jar $jar artifact-put $task project-guide DOCUMENT text/markdown README.md
+& $java -jar $jar artifact-list $task
+& $java -jar $jar artifact-get $task project-guide "target/$task.md" 1
+```
+
+| Command | Behavior |
+| --- | --- |
+| `artifact-put <taskId> <name> <type> <contentType> <source>` | Save a file under a logical name scoped to the task. |
+| `artifact-list <taskId>` | List every saved revision with its type, byte count and SHA-256 digest. |
+| `artifact-get <taskId> <name> <destination> [version]` | Verify and download a specific revision. Omit the version for the latest one. |
+
+[ArtifactType](agent-runtime/artifact/ArtifactType.java) supports `LLM_OUTPUT`, `SOURCE_CODE`, `DOCUMENT`, `REQUIREMENTS`, `ARCHITECTURE`, `TEST_REPORT` and `LOG`. Agents and callers explicitly publish artifacts. Ordinary agent output fields still go into the event payload.
+
+### Configure MinIO
+
+The [MinIO adapter](agent-runtime/artifact/MinioArtifactStore.java) uses the Java SDK with an existing S3-compatible endpoint and bucket. The application does not start a MinIO server or create a bucket. Supply the following environment variables to the CLI process.
+
+| Variable | Value |
+| --- | --- |
+| `ARTIFACT_STORE` | `minio` to enable MinIO, or `local` for the filesystem. |
+| `MINIO_ENDPOINT` | S3 API endpoint, for example `http://127.0.0.1:9000` for a local server. |
+| `MINIO_BUCKET` | Existing bucket. The name `local` is reserved for the filesystem. |
+| `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY` | Credentials supplied by the host or a secret manager. |
+
+Grant access to upload and read objects, look up the bucket region and remove unpublished uploads after a version conflict. Large uploads may require multipart permissions. The same CLI commands work with either adapter. Switching adapters does not migrate historical content. Use the original directory or endpoint and bucket to retrieve earlier versions.
+
+### Publishing and recovery
+
+The manager stages the input in a temporary file while computing its size and SHA-256, so uploads need temporary disk space proportional to the file size. It writes a UUID-keyed object before appending an `ARTIFACT_STORED` event. PostgreSQL stores the task, name, type and [ArtifactReference](agent-runtime/artifact/ArtifactReference.java). Replay restores metadata without downloading content or changing the pending workflow step.
+
+Each name keeps a stable artifact ID. Repeating the current content, type, media type and bucket reuses the existing revision. Changes create a new object and advance the version. The manager discards an unpublished object after a confirmed stream conflict. Object storage and PostgreSQL use separate commits, so a crash or ambiguous database failure can leave an unreferenced object. Check the full event history before removing any such object.
+
+### Java example
+
+```java
+try (var storage = ArtifactStore.configured();
+     var input = Files.newInputStream(Path.of("README.md"))) {
+    var artifacts = workflow.artifacts(storage);
+    var saved = artifacts.save(taskId, "project-guide", ArtifactType.DOCUMENT, "text/markdown", input);
+    System.out.println(saved.reference().contentHash());
+}
+```
+
+The caller owns input and output streams. If `download` reports a size or hash mismatch, discard the output. The CLI writes to a temporary file and publishes it only after verification.
+
 ## Resource versions and cognitive retries
 
 A **cognitive retry** means running an agent again to reconsider its decision. If a concurrent edit leaves the decision valid, the scheduler can retry just the database write. Neither operation consumes a Developer rework attempt.
 
 The stream version orders every event for a task. Each top-level shared-context key also has its own [ContextDependency](agent-runtime/domain/ContextDependency.java). Its version starts at 1 and advances only when the SHA-256 hash of its JSON value changes. Object keys are sorted before hashing. Restoring a previous value restores the hash but advances the resource version again.
+
+### Dependency-aware decision validation
+
+[ContextManager.canReuse](agent-runtime/context/ContextManager.java) checks the task, role, declared inputs and captured versions and hashes. [SdlcWorkflow.requiresCognitiveRetry](agent-runtime/runtime/SdlcWorkflow.java) exposes the result for a saved action. The [scheduler](agent-runtime/execution/SdlcScheduler.java) applies the same check when an agent result encounters a stream conflict.
+
+Agents can declare or read `artifact:project-guide` as a dependency. Its value is an immutable `Artifact` with a reference. Its dependency version and hash come from the stored revision and file content. Changing a different artifact leaves this dependency valid. Reading a file directly outside the managed context bypasses tracking.
 
 The four built-in agents declare their inputs through [ContextAwareAgent](agent-runtime/domain/ContextAwareAgent.java). The [Context Manager](agent-runtime/context/ContextManager.java) also records individual keys read during execution. A result with complete coverage stores a [ContextSnapshot](agent-runtime/domain/ContextSnapshot.java) in its event payload. Replay restores the latest snapshot for each action, keeping Developer implementation and rework separate.
 
@@ -186,7 +261,7 @@ boolean retry = workflow.requiresCognitiveRetry("invoice", Action.DESIGN); // fa
 
 `updateResources` appends a `CONTEXT_UPDATED` event and preserves the last workflow step. The query checks the task, agent, declared inputs, and every captured resource version and hash. A changed acceptance criterion makes the query return `true`. The query itself never schedules work or reopens a completed task.
 
-When an agent result encounters a concurrent write, the scheduler reloads the task. If the same action is pending and its output keys are untouched, it retries the append with the original decision when dependencies still match. Otherwise, changed or incomplete inputs require a fresh execution for managed agents. These retries leave the Developer rework count unchanged. Superseded actions, conflicting output writes, unmanaged agents, and conflicts that persist after two retries surface a concurrency error.
+When a local agent result encounters a concurrent write, the scheduler reloads the task. If the same action is pending and its output keys are untouched, it retries the append with the original decision when dependencies still match. Otherwise, changed or incomplete inputs require a fresh execution for managed agents. These retries leave the Developer rework count unchanged. Superseded actions, conflicting output writes, unmanaged agents, and conflicts that persist after two retries surface a concurrency error.
 
 **Coverage limit.** Missing resources, empty declarations, whole-map scans and older results without snapshots prevent reuse. The runtime cannot detect undeclared inputs outside the managed context. An agent that relies on files, network responses, a changing model, or the stream version itself must expose those inputs as versioned resources or opt out of reuse.
 
@@ -225,12 +300,14 @@ var decisionId = UUID.randomUUID();
 var proposal = new NegotiationMessage(UUID.randomUUID(), negotiationId, architect.getName(),
         decisionId, NegotiationMessageType.PROPOSAL, "Use checked integer addition",
         List.of("requirement:total"), 1, Instant.now());
-engine.submit("review", architect, proposal);
+var inputs = workflow.load("review");
+engine.submit(inputs, architect, proposal, Set.of("first", "second"));
 var acceptance = new NegotiationMessage(UUID.randomUUID(), negotiationId, tester.getName(),
         decisionId, NegotiationMessageType.ACCEPTANCE, "The overflow test passes",
         List.of("test:overflow"), 1, Instant.now());
 var session = engine.submit("review", tester, acceptance);
 // session.status() == NegotiationSession.Status.ACCEPTED
+// session.decisionValidity() == DecisionStatus.VALID
 ```
 
 | Message | Rule |
@@ -245,6 +322,94 @@ var session = engine.submit("review", tester, acceptance);
 
 The runtime checks the registered agent instance and the claimed sender ID. Proposal authors cannot approve or reject their own proposal. The default permits all registered agents to participate. The full engine constructor accepts a [DecisionAuthority](agent-runtime/negotiation/DecisionAuthority.java) for additional role or decision restrictions and a [ConsensusStrategy](agent-runtime/negotiation/ConsensusStrategy.java) for voting rules. The caller is responsible for authenticating remote clients before selecting a local agent. Negotiation outcomes are advisory. They never authorize an SDLC transition or grant human approval.
 
+### Dependency-aware negotiation decision invalidation
+
+A negotiation records what the participants agreed to. [DecisionStatus](agent-runtime/decision/DecisionStatus.java) tells a caller whether the accepted decision still applies to the current inputs. Use the task state that the author actually read when submitting a proposal. Declare every relevant context key, including versioned files such as `artifact:api-contract`. Evidence references are descriptive and do not declare dependencies.
+
+The proposal event stores a [ContextSnapshot](agent-runtime/domain/ContextSnapshot.java) with the resource IDs, versions and SHA-256 hashes. The engine checks those inputs again when accepting a vote, including after a concurrent write. An unrelated stream update leaves the proposal usable. If an input changes before agreement, the engine refuses acceptance. A counter-proposal can refresh the snapshot using current state and a complete dependency set. It can add keys. It must retain the previous keys. A counter-proposal without a declaration inherits the previous snapshot.
+
+Continuing the example above, a frontend change leaves the decision valid. Changing the first line item invalidates it.
+
+```java
+var states = new StateManager(store);
+states.updateResources(workflow.load("review"), Map.of("frontend", "v2"));
+var before = engine.decisionValidity("review", decisionId); // VALID
+
+states.updateResources(workflow.load("review"), Map.of("first", 95));
+var current = engine.session("review", negotiationId);
+current.status();             // ACCEPTED
+current.decisionValidity();   // INVALIDATED
+current.changedResources();   // [first]
+current.canReuseDecision();   // false
+```
+
+| Decision validity | Meaning |
+| --- | --- |
+| `VALID` | Every declared input matches the snapshot of an accepted proposal. |
+| `INVALIDATED` | A direct resource input is missing or its version or hash changed. Restoring old content still advances the version. |
+| `SUPERSEDED` | A newer accepted decision explicitly replaces this decision. |
+| `STALE` | A prerequisite decision lost validity while direct resource inputs still match. |
+| `UNVERIFIED` | An accepted decision has no dependency snapshot. This includes legacy decisions and proposals submitted without dependencies. |
+| `NOT_APPLICABLE` | The negotiation is open, rejected or escalated. |
+
+Only `VALID` decisions qualify for reuse. A returned session reflects one stream read. Query `engine.decisionValidity(taskId, decisionId)` again before relying on a previous decision. The engine derives validity from recorded events during replay, preserving the original votes, token usage and acceptance status. The validity query adds no events. A replacement decision requires a new decision ID and negotiation ID. The runtime does not automatically start another negotiation. Undeclared or external inputs remain outside this check.
+
+### Decision dependencies and selective renegotiation
+
+Each task has a [decision dependency graph](agent-runtime/decision/DecisionDependencyGraph.java). Declare a prerequisite with `DecisionDependencyGraph.key(parentId)` alongside ordinary resources. The reserved `decision:<UUID>` key pins the accepted event's sequence and identity. Only earlier valid decisions in the same task can serve as prerequisites. This ordering prevents cycles. The runtime reconstructs the graph from the event stream.
+
+For example, assume an accepted design decision depends on the `contract` resource. A second decision about implementation can depend on the design. The following example uses a fresh proposal and acceptance message for the second decision.
+
+```java
+engine.submit(workflow.load(taskId), architect, implementationProposal,
+        Set.of(DecisionDependencyGraph.key(designId)));
+var implementation = engine.submit(taskId, tester, implementationApproval);
+var guard = workflow.executionGuard();
+guard.bind(taskId, Action.IMPLEMENT, implementation.decisionId());
+ChangeImpactAnalyzer analyzer = engine.impactAnalyzer(taskId);
+Set<UUID> affected = analyzer.findAffectedDecisions("contract");
+var breakdown = engine.graph(taskId).analyze("contract");
+```
+
+[AgentDecision](agent-runtime/decision/AgentDecision.java) links each accepted decision to its [provenance](agent-runtime/decision/DecisionProvenance.java) and [dependencies](agent-runtime/decision/DecisionDependency.java). The decision retains its task, acceptance event, final participants and replacement link. Provenance records the negotiation, snapshot, parent decisions, evidence, generation metadata and acceptance time. Each dependency pins a resource ID, type, expected version and content hash.
+
+The set-based proposal API defaults to `DATA` for resources and `HARD` for decisions. Use the map overload to specify `HARD`, `SEMANTIC`, `DATA`, `SOFT` or `PROVENANCE` explicitly, for example `engine.submit(state, author, proposal, Map.of("contract", DependencyType.SEMANTIC))`. All five labels currently use the same conservative version and hash checks. Selective renegotiation preserves the labels.
+
+`states.resourceChanges(taskId)` derives [ResourceChangedEvent](agent-runtime/decision/ResourceChangedEvent.java) records from the event history. A new resource advances from version zero to one. Identical writes produce no change. Several resources can share a source event ID. Pass a change to `analyzer.findAffectedDecisions(change)` to look up the decisions that currently depend on that resource.
+
+The [impact analyzer](agent-runtime/decision/ChangeImpactAnalyzer.java) reports direct and indirect dependencies for a proposed change. The [invalidation engine](agent-runtime/decision/InvalidationEngine.java) evaluates actual changes in acceptance order. In this example a contract edit makes the design `INVALIDATED` and the implementation decision `STALE`. Direct invalidation takes precedence when both apply. [Negotiation revalidation](agent-runtime/decision/RevalidationEngine.java) checks prerequisites again before allowing a vote.
+
+[Selective renegotiation](agent-runtime/negotiation/SelectiveRenegotiation.java) starts with the affected parents. The host supplies fresh negotiation and decision IDs and sends the new proposal through the engine.
+
+```java
+var plan = engine.planRenegotiation(taskId, designId);
+var reviewers = plan.participants();
+engine.renegotiate(workflow.load(taskId), architect, replacementProposal, designId);
+```
+
+Only the proposal author and approving agents from the previously accepted round may participate. The host coordinates their messages. Once the replacement design is accepted, plan and renegotiate the implementation decision. The plan follows accepted replacements for stale prerequisites. The original vote and inputs remain in history. The replaced decision now reports `SUPERSEDED`.
+
+The [execution guard](agent-runtime/decision/ExecutionGuard.java) applies to explicitly bound actions. Use `guard.bindAll(taskId, action, List.of(designId, contractId))` to pin multiple roots and their transitive prerequisites. The reservation and destination precondition carry every root version. The single-root fields remain available for older clients. Bind the accepted replacement with `guard.bind(taskId, Action.IMPLEMENT, replacementId)` before resuming. The binding survives restart. An unrelated decision cannot replace it. The scheduler checks validity before scheduling, executing and retrying a conflicting result write. A blocked action raises `IllegalStateException` and leaves the pending workflow step intact. The guard cannot undo external side effects already performed by an agent. Unbound actions continue through the usual policy checks.
+
+### Decision provenance
+
+Provide the actual generation details with the proposal or counter-proposal that produced the decision. The example uses placeholder identifiers.
+
+```java
+var generation = new DecisionProvenance.Generation("model-id", "prompt-v7", "policy-v3");
+engine.submit(state, architect, proposal, Map.of("contract", DependencyType.SEMANTIC), generation);
+engine.submit(taskId, tester, approval);
+var provenance = engine.graph(taskId).require(proposal.decisionId()).provenance();
+```
+
+The accepting event stores the winning round's generation details, the active snapshot ID, direct parent decision IDs and distinct evidence references from the discussion in order of appearance. Missing model, prompt and policy identifiers remain null. Replay derives the available provenance for older acceptances from historical events. Use the generation overload of `renegotiate` to record a replacement proposal's own generation details.
+
+### Graph traversal and persistence
+
+The in-memory graph builds a reverse adjacency index. Breadth-first search uses a visited set to process each reachable decision once, including when paths converge or input contains a cycle. For V vertices and E edges, the worst-case traversal takes **O(V + E)** time and **O(V)** auxiliary space with constant-time hash lookups. The graph and index occupy **O(V + E)** space. Replaying the event stream to construct the graph is a separate step.
+
+[PostgreSQL](agent-runtime/state/DecisionProjection.java) uses a recursive CTE with `UNION` to deduplicate visited decision IDs. The query follows each decision's reverse edges within one task. Actual query cost depends on the database plan and data distribution. A separate graph database is unnecessary.
+
 ### Limits and recovery
 
 - The default [budget](agent-runtime/negotiation/NegotiationBudget.java) allows three rounds, 4,096 token units and five minutes. Each argument is limited to 2,048 characters with up to eight references of 256 characters each. Repeated arguments are rejected after normalizing case and whitespace.
@@ -254,18 +419,142 @@ The runtime checks the registered agent instance and the claimed sender ID. Prop
 - Accepted messages use their message UUID as the event ID. Resending the identical message returns the latest session without a second charge. Reusing the ID with changed content fails. Concurrent writers revalidate against the latest committed events after a version conflict, with up to four retries.
 - `NEGOTIATION_MESSAGE` records the message, budget, cumulative cost and outcome together. `NEGOTIATION_CLOSED` records a closure without an incoming message. `engine.session(taskId, negotiationId)` reconstructs the session in stream order after a restart. The last workflow step, retry count and resource versions remain intact.
 
+## Execution reservations and external effects
+
+The [ExecutionCoordinator](agent-runtime/execution/ExecutionCoordinator.java) uses the scheduling event UUID as the logical execution ID. Each attempt gets a unique reservation ID, a monotonically increasing fencing token and a lease. The default lease is five minutes. Pass a `Duration` as the fourth argument to `SdlcWorkflow` to configure it. A retry of the same logical operation keeps its idempotency key.
+
+1. The scheduler checks the current work item and any bound decision. It captures the acceptance version and dependencies, including the parent decisions' inputs.
+2. PostgreSQL locks the task stream, checks its version and reserves the execution. A second worker cannot claim an active reservation. The transition from `RESERVED` to `RUNNING` checks ownership, expiry and stream version again.
+3. The agent executes outside the database transaction. Local agents must be safe to recompute. Implement [ExternalAgent](agent-runtime/execution/ExternalAgent.java) for calls with external effects.
+4. The store verifies the reservation and commits the result event, stream version and completion status together. A worker that has lost ownership cannot publish a result. Changed resource versions or a changed decision binding after an external effect require compensation assessment.
+
+### Tool contract
+
+The adapter receives an [ExecutionPrecondition](agent-runtime/execution/ExecutionPrecondition.java) alongside the agent context. For unbound actions the decision ID is null and the decision version is zero. Bind decision-sensitive actions through `workflow.executionGuard().bind(...)`.
+
+The destination must atomically check the expected resource revisions and fencing token when applying the effect. Deduplicate the idempotency key durably and return the saved outcome for repeats. A fencing token is comparable within the issuing database's sequence. The destination must track the highest token per protected resource. A newer token that has not reached the destination cannot stop an older request on its own. Use target-side conditional writes or an authoritative precondition check as well.
+
+The runtime cannot guarantee exactly-once effects at a destination that lacks these capabilities. The demo uses local agents. Tests use controlled external adapters.
+
+### Independent lifecycles
+
+Decision validity, execution outcome, cancellation and compensation can change independently. A completed execution can remain `SUCCEEDED` while its decision becomes `STALE` and its external effect is later compensated.
+
+| Concern | How to inspect it | What changes it |
+| --- | --- | --- |
+| Decision validity | `decisionValidity(taskId, decisionId)` | Dependency changes can block future use. They preserve prior execution receipts and never request cancellation or compensation. |
+| Execution outcome | `reservation.status()` | A confirmed effect that cannot be published is recorded as `APPLIED_UNCOMMITTED` for review. |
+| Cancellation | `reservation.cancellationStatus()` | An explicit request moves `NONE` to `REQUESTED`, `CONFIRMED` or `TOO_LATE`. |
+| Compensation | `reservation.compensation().status()` | An explicit request moves `NONE` to `REQUIRED`. Each attempt enters `RUNNING` and ends in `COMPENSATED` or `FAILED`. |
+
+Call `workflow.cancelPending(taskId)` to fence scheduled work even before reservation, or `workflow.executions().requestCancellation(executionId)` for an existing execution. Local confirmation prevents publication without interrupting a Java thread. For an in-flight external call the host must contact the destination and reconcile the outcome. A cancellation request alone cannot stop the remote operation.
+
+For a confirmed external effect in `SUCCEEDED` or `APPLIED_UNCOMMITTED`, first assess whether to undo it. Call `requestCompensation(executionId)` on the coordinator, then `compensate(executionId, handler)`. The handler must use the supplied stable undo key and `claim.compensation().fencingToken()` and confirm success before returning. A failed attempt or an expired lease permits a retry with a new attempt ID and fence. The original execution receipt stays intact. Neither cancellation nor compensation schedules replacement work.
+
+### Choosing a stop strategy
+
+Use `workflow.cancelPending(taskId)` for scheduled work without a reservation. For an existing execution, call `workflow.executions().stop(executionId, cancellation, recovery)`. The host supplies a [safe cancellation callback](agent-runtime/execution/SafeCancellation.java) and a [destination lookup](agent-runtime/execution/ReconciliationService.java). Both run outside database locks. The lower-level `requestCancellation` records the request without calling either service.
+
+| Stage | Runtime behavior |
+| --- | --- |
+| Pending or reserved | Fence the work as `ABORTED`. The original worker cannot start or publish. |
+| Running locally | Block publication. Local agents must keep side effects out of their computation. |
+| Running externally with safe cancellation | Submit a fenced cancellation. Confirm only after definitive proof of no effect. An ambiguous reply returns `RECONCILE`. |
+| Running externally without safe cancellation | Return `AWAIT_COMPLETION`. The worker can publish a valid result. If the lease expires, call `stop` again to inspect the destination. |
+| Unknown or awaiting recovery | Inspect the destination before taking further action. Never issue a blind retry. |
+| Completed | Recheck the decision binding, version and recorded inputs. Return `VALID` or `INVALID` for local work. A stale successful external effect or unpublished effect returns `REVIEW_EFFECT`. |
+
+External actions default to safe completion. An adapter may override `supportsSafeCancellation(action)` when the destination can safely cancel a specific attempt. The reservation stores this capability across restarts. The callback must honor the original fence and tolerate duplicate requests. A late cancellation cannot undo an applied effect.
+
+Use `revalidate(executionId)` for a read-only assessment. The runtime checks the recorded context snapshot when available. Otherwise it compares the original resource keys against their revisions immediately after the result, accounting for the operation's own writes. The assessment describes the observed state. It does not authorize another write. For `REVIEW_EFFECT`, verify the effect with the destination or explicitly request compensation.
+
+### Recovery after an ambiguous call
+
+Inspect `workflow.executions().reservation(executionId)` after a failure. The host supplies the tool-specific [reconciliation service](agent-runtime/execution/ReconciliationService.java) and [compensation handler](agent-runtime/execution/CompensationHandler.java).
+
+| Observation or state | Recovery |
+| --- | --- |
+| Timeout or lost response | The execution becomes `UNKNOWN`. A crashed worker's expired external `RUNNING` lease also requires reconciliation. The scheduler blocks repeat dispatch. |
+| `APPLIED` | Call `reconcile(executionId, service)` with the confirmed result. The coordinator validates the original inputs and decision before publishing it. |
+| `NOT_APPLIED` | Return this only when the destination proves the original request cannot still apply. A pending cancellation becomes `CONFIRMED` and the execution becomes `ABORTED`. Otherwise the next step may claim a fresh lease. |
+| Outcome still unknown | Leave the work in `RECONCILIATION_REQUIRED` and investigate again. |
+| `APPLIED` after a cancellation request | Cancellation becomes `TOO_LATE`. A safely cancellable action is held as `APPLIED_UNCOMMITTED`. An irreversible action can publish if its inputs and decision remain valid. |
+
+## Adaptive recovery
+
+The Java API supports multiple workflows in a project. Existing task streams remain readable without migration. Attach a task once to enable hierarchy checks. Enable the scheduler scan separately on each worker that should detect context edits and artifact revisions. The CLI demo keeps its original behavior.
+
+```java
+var flow = new runtime.SdlcWorkflow(store);
+var project = java.util.UUID.randomUUID();
+var backend = java.util.UUID.randomUUID();
+var control = flow.recovery(project);
+control.write(project, journal -> {
+    var hierarchy = new recovery.Hierarchy(journal);
+    hierarchy.create(project, recovery.Hierarchy.Scope.PROJECT, null, "Store");
+    hierarchy.create(backend, recovery.Hierarchy.Scope.WORKFLOW, project, "Backend");
+    return backend;
+});
+flow.create("invoice", 90, 10, false);
+control.attach(backend, "invoice");
+var budget = new recovery.planning.RecoveryBudget(20, 3, 4, 8192,
+        java.time.Duration.ofMinutes(15));
+flow.enableRecovery(budget, state -> recovery.RecoveryCoordinator.Advice.defaults());
+flow.step("invoice");
+flow.step("invoice");
+new state.StateManager(store).updateResources(flow.load("invoice"), java.util.Map.of("first", 95));
+var incidents = control.scan(domain.TaskIds.from("invoice"),
+        recovery.RecoveryCoordinator.Advice.defaults(), budget);
+var plan = control.read().require(incidents.getFirst().plan(),
+        recovery.planning.RecoveryPlan.class);
+var available = plan.ready(java.time.Instant.now());
+```
+
+### Ownership, authority and suspension
+
+Each project, workflow, task attachment and recovery subject has an independent sequence. Task progress continues to use the original task stream. A journal command commits a batch with a project-wide optimistic concurrency check. A conflict requires a fresh read. Execution fences advance on permission changes. PostgreSQL checks ownership and fences in the transaction that reserves work, starts it or publishes results. The destination must also enforce the supplied guard and decision versions. Suspension leaves child state intact and prevents new work. In-flight work still needs safe completion or a host cancellation handler.
+
+Use `Hierarchy.dependency` for task or workflow edges. A hard cycle opens a negotiation request and stays blocked until an accepted resolution. Soft edges allow cycles. The host supplies verified condition evidence. A scoped exception requires an accepted negotiation in the parent voting task referencing the exception ID. Use `control.decisions(journal).usable(...)` when evaluating a scoped policy. The host identifies conflicts and authenticates reviewers.
+
+`control.complete` checks attached tasks and requires all seven completion conditions. The host supplies evidence for the test, decision, negotiation, effect, artifact and Definition of Done checks. Keep, reopen, request review or create a successor through `Hierarchy.change`. Successors preserve the original workflow and identify their predecessor.
+
+### Impact and review
+
+[ImpactGraph](agent-runtime/recovery/ImpactGraph.java) combines decision edges, execution bindings, recorded reads, registered consumption links and effect dependencies. Record cross-workflow consumption with `control.graph(journal).link(producerId, consumerId, type, artifact)`. A null artifact represents a direct execution dependency. The graph can only trace known inputs.
+
+An artifact review records the producer and affected consumers. The winning proposal must reference `<reviewId>/<outcome>` and the accepted snapshot must match the artifact version and hash. A verified `KEEP` prunes only that edge for this change. A different invalid dependency can still reach the same consumer. A blocked consumer receives a task hold. Use `authorizeConditional` to record a reviewer and evidence for conditional use. A verified keep releases matching holds. A rejected revision requires a negotiated replacement. The host supplies negotiation messages. Use a consensus threshold that includes all required participants.
+
+The default [impact policy](agent-runtime/recovery/Impact.java) weights dependency type, execution status, reversibility, effect type, execution and artifact counts, business criticality, sensitivity and recovery cost. The last three inputs range from 0 to 100. The agent estimate sets a lower bound. The largest root score plus one third of the remaining distinct root scores determines the aggregate, capped at 100. Medium starts at 35, high at 60 and critical at 85. Critical loss forces critical severity. Unknown effects and failed compensation require at least high severity.
+
+Escalation takes effect immediately. Reductions require five stable minutes by default. High severity holds affected tasks. Critical severity suspends at least the owning workflow and reaches the project for cross-workflow impact. Even after stabilization, `control.impact(journal).approve(target, reviewer, evidence)` is required to clear a critical hold. Other outstanding holds remain in force. Scanning runs on enabled steps or explicit calls. Idle projects need a host timer.
+
+### Recovery actions and effect receipts
+
+[RecoveryPlanner](agent-runtime/recovery/planning/RecoveryPlanner.java) validates a DAG of required actions plus optional model additions. The default model contributes no actions. Supply a model adapter and an action policy to the coordinator constructor for custom planning. The default policy leaves reexecution and resume to explicit host commands. [ReplanningEngine](agent-runtime/recovery/planning/ReplanningEngine.java) preserves identical subgraphs, retains spent budgets and refuses to replace running work without reconciliation.
+
+Call `control.dispatch` for one action or `control.parallel` for independent branches. Claims commit before the handlers run. The host supplies tool handlers, model calls, negotiation participants and manual decisions. A lost response requests human review. A crashed worker leaves a running claim. Inspect destination evidence before calling `control.record` with its attempt ID. Never repeat the external action just to save a receipt. After the plan completes, call `control.resolve` and recheck holds. `resumeCancelled` can schedule a fresh action for a previously aborted pending execution.
+
+Register steps and effects using [SideEffectTracker](agent-runtime/sideeffect/SideEffectTracker.java) in a committed journal command. [EffectRuntime](agent-runtime/sideeffect/EffectRuntime.java) requires a durable `INTENDED` record before dispatch. It records `IN_PROGRESS` before tool I/O. A graph inference can only suggest an effect. Unknown results hold the affected task until destination verification or a recorded human decision. Compensation runs in reverse dependency order and keeps the original applied receipt. Use idempotent external adapters and retain the stable effect key across recovery.
+
+The [recovery tests](src/test/java/recovery/AdaptiveRecoveryTest.java) include selective pruning, concurrent branches, partial recovery, escalation, stabilization, evidence checks and budget exhaustion. Cross-project dependencies are deferred.
+
 ## Event history and recovery
 
 Each [AgentEvent](agent-runtime/domain/AgentEvent.java) carries an event UUID, a task UUID, a sequence number, an [EventType](agent-runtime/domain/EventType.java), a schema version, a timestamp, and a Jackson `JsonNode` payload. New events use schema version 1. Replay stops with an explicit error on an unsupported schema version. The CLI's `version` field reports the last sequence number for the task.
 
 ### Atomic appends
 
-[PostgreSqlEventStore](agent-runtime/state/PostgreSqlEventStore.java) writes to two [PostgreSQL tables](agent-runtime/state/EventSchema.java).
+[PostgreSqlEventStore](agent-runtime/state/PostgreSqlEventStore.java) writes to four [PostgreSQL tables](agent-runtime/state/EventSchema.java).
 
 | Table | Purpose |
 | --- | --- |
 | `agent_event` | Stores the ordered history with a UUID primary key, JSONB payload, and unique `(task_id, sequence)` pairs. Sequences start at 1. |
+| `recovery_event` | Stores project, workflow, ownership, evidence and recovery events. Each subject has a sequence. A unique task attachment enforces one owner. |
 | `agent_stream` | Stores the current version for each task. A new stream starts at version 0. |
+| `execution_reservation` | Keeps the current owner, lease, idempotency key, fence, preconditions, outcome, cancellation status and compensation attempt for each execution. The `execution_fence` sequence allocates tokens. |
+| `decision_dependency` | Stores the typed edges of accepted decisions. The key is `(task_id, decision_id, dependency_id)` and `idx_dependency_id` indexes resource lookups by dependency and task. |
+
+The first installation of the dependency table backfills earlier acceptances from the most recent snapshot declared in each negotiation. New edge rows commit in the same transaction as the accepting vote and stream version. If projection fails, all three writes roll back.
 
 The caller passes the version it read to `append(event, expectedVersion)`. The event sequence must equal `expectedVersion + 1`. The convenience method `append(event)` derives the expected version from the sequence.
 
@@ -290,9 +579,7 @@ DEVELOPER_STARTED → CODE_GENERATED
 TEST_STARTED → TEST_PASSED
 ```
 
-A `RETRY_REQUESTED` event records approved rework. Each role's start event identifies pending execution. If the process stops before the result is recorded, the action can run again with the same execution ID. The demo calculations have no external side effects. When integrating external tools, use the execution ID to prevent duplicate effects.
-
-Run only one worker per task at a time.
+A `RETRY_REQUESTED` event records approved rework. Each role's start event identifies pending execution. Reservation changes do not add workflow events. Local work can resume after an expired lease. External work follows the reconciliation rules above. Startup migrates legacy execution statuses into separate fields using the available receipt data. It cannot reconstruct original lease details overwritten by older compensation attempts. Preserve the reservation table and fencing sequence alongside the event stream when restoring a database.
 
 ### Upgrading an existing PostgreSQL cluster
 
@@ -306,15 +593,18 @@ On first access, the runtime migrates the previous `agent_events` table and init
 | --- | --- | --- |
 | Agents and execution | Four deterministic Java agents run the calculation, detect a failed assertion and complete a correction. | Connect an LLM, generate source changes, integrate with Git and run an external project's test suite. |
 | Failure diagnosis and planning | Evidence rules cover six failure types. The demo exercises automatic Developer rework. | Extend diagnosis and planning beyond the calculation scenario. |
-| Governance | Policy checks enforce permissions and retry limits. Rejections and approval requests pause the workflow. | Add an interface to collect approvals and resume work. [RiskAssessment](agent-runtime/policy/RiskAssessment.java) defines the data model only. Risk scoring is still pending. |
-| State and recovery | PostgreSQL stores events atomically. Replay restores task state, pending work and resource snapshots. | External tools will need to handle repeated execution IDs safely. |
-| Context and negotiation | The scheduler validates tracked dependencies. Agents can exchange bounded, persistent messages through the negotiation API. | Track external inputs and integrate model-specific token counting when connecting an LLM. |
+| Governance and impact | Role permissions and retry limits govern task proposals. The [impact policy](agent-runtime/recovery/Impact.java) scores recovery risks, escalates immediately and delays severity reductions. A critical suspension requires human approval even after severity falls. | Connect reviewer authentication and an approval interface. General task proposal risk scoring remains separate from recovery scoring. |
+| State and execution | PostgreSQL replay restores task progress and recovery records. Reservations, leases and fencing protect result publication. | External services must enforce preconditions and idempotency keys and provide evidence for reconciliation. |
+| Context and negotiation | Agents exchange persistent, bounded messages. The runtime checks tracked dependencies and identifies participants for selective renegotiation. | The host must register external dependencies, coordinate messages and apply accepted replacements. Fully automatic renegotiation remains partial. |
+| Recovery planning and resume | The planner checks action dependencies and budgets, preserves unaffected results during replanning and supports parallel dispatch. A completed plan can reschedule an aborted pending execution. | The host drives handlers and review decisions. General automatic workflow resumption, a background recovery worker and cross-project dependencies remain open. |
 
 ## Verification
 
-The latest recorded Maven run passed **42 tests** with zero failures, errors or skips. The separate restart check also passed.
+The latest recorded Maven run passed **100 tests** with zero failures, errors or skips. The separate restart check also passed.
 
-`mvn clean verify` builds the JAR and tests the normal workflow, policy decisions, dependency invalidation, negotiation rules and budgets, concurrent writers, transaction rollback, schema upgrades, and recovery from every event boundary in the demo.
+`mvn clean verify` builds the JAR and tests the normal workflow, policy decisions, dependency invalidation, negotiation rules, budgets, transitive decision invalidation, selective renegotiation, execution guards, provenance, lease transfer, cancellation races, reconciliation, compensation retries, concurrent writers, transaction rollback, schema upgrades, and recovery from every event boundary in the demo.
+
+Artifact tests cover local version history, content integrity, concurrent writes and replay of a 10 MiB document through PostgreSQL. The MinIO SDK test sends signed requests to a loopback HTTP test server. It requires no live MinIO credentials.
 
 After building the JAR, run the restart check in PowerShell.
 

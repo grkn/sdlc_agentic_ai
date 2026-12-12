@@ -30,7 +30,7 @@ public class StateReducer {
             case DESIGN_COMPLETED -> new AgentState(taskId, version, TaskStatus.DESIGN_READY, null, retries);
             case DEVELOPER_STARTED -> {
                 // Legacy streams started rework directly, without a RETRY_REQUESTED event.
-                boolean legacyRetry = state.status() != TaskStatus.RETRY_PENDING
+                boolean legacyRetry = !event.payload().has("recoveryOf") && state.status() != TaskStatus.RETRY_PENDING
                         && Action.REWORK.name().equals(event.payload().path("action").asText());
                 yield new AgentState(taskId, version, TaskStatus.RUNNING, Action.IMPLEMENT.role(),
                         legacyRetry ? retries + 1 : retries);
@@ -42,7 +42,7 @@ public class StateReducer {
                     Action.REWORK.role(), retries + 1);
             case TEST_PASSED -> new AgentState(taskId, version, TaskStatus.COMPLETED, Action.TEST.role(), retries);
             case AGENT_FAILED -> new AgentState(taskId, version, TaskStatus.FAILED, null, retries);
-            case CONTEXT_UPDATED, NEGOTIATION_MESSAGE, NEGOTIATION_CLOSED, FAILURE_CLASSIFIED,
+            case ACTION_DECISION_BOUND, CONTEXT_UPDATED, ARTIFACT_STORED, NEGOTIATION_MESSAGE, NEGOTIATION_CLOSED, FAILURE_CLASSIFIED,
                     APPROVAL_REQUESTED, PROPOSAL_REJECTED ->
                     new AgentState(taskId, version, state.status(), state.currentAgent(), retries);
             default -> throw new UnsupportedOperationException(event.type().name());

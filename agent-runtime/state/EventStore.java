@@ -1,11 +1,17 @@
 package state;
 
+import decision.ChangeImpactAnalyzer;
+import decision.DecisionDependencyGraph;
 import domain.AgentEvent;
 import domain.TaskIds;
 import java.util.List;
 import java.util.UUID;
 
 public interface EventStore {
+    default ChangeImpactAnalyzer impactAnalyzer(String taskId) {
+        return resourceId -> DecisionDependencyGraph.replay(getEvents(taskId)).findAffectedDecisions(resourceId);
+    }
+
     default void append(AgentEvent event) {
         append(event, event.sequence() - 1);
     }
