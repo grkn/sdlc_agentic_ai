@@ -1,0 +1,15 @@
+package domain;
+
+public enum TaskStatus {
+    CREATED,
+    DEFINING_REQUIREMENTS,
+    REQUIREMENTS_READY,
+    DESIGNING,
+    DESIGN_READY,
+    RUNNING,
+    CODE_READY,
+    TESTING,
+    FAILED,
+    RETRY_PENDING,
+    COMPLETED
+}

@@ -1,0 +1,10 @@
+package classifier;
+
+public enum FailureType {
+    IMPLEMENTATION_ERROR,
+    REQUIREMENT_AMBIGUITY,
+    ARCHITECTURE_VIOLATION,
+    TEST_DEFECT,
+    INFRASTRUCTURE_ERROR,
+    UNKNOWN
+}
