@@ -4,7 +4,7 @@ SDLC Agent Runtime coordinates four agents through a software development task. 
 
 The project is a **Java 21 modular monolith** packaged as one executable JAR. Embedded PostgreSQL stores the event history so a later process can resume the task. The demo uses deterministic Java agents and a two-item calculation to exercise the full workflow.
 
-[Quick start](#quick-start) · [What works today](#what-works-today) · [Missing architecture](#missing-architecture) · [Modules](#architecture) · [Agent workflow](#agent-workflow) · [Automatic failure routing](#automatic-failure-routing) · [Verification](#verification)
+[Quick start](#quick-start) · [What works today](#what-works-today) · [Missing architecture](#missing-architecture) · [Modules](#architecture) · [Reasoning workflow](#reasoning-workflow) · [Agent workflow](#agent-workflow) · [Automatic failure routing](#automatic-failure-routing) · [Verification](#verification)
 
 ## Architecture at a glance
 
@@ -15,6 +15,9 @@ flowchart TD
     User[CLI or Java application] --> Runtime
     subgraph App[One Java process]
         Runtime[Load the task] --> Planner[Choose the next action]
+        Runtime -->|Optional search| Search[Compare candidate solutions using evidence]
+        Search --> Review[Apply task policy and ask the decision authority]
+        Review --> History
         Planner --> Gate{Permitted?}
         Gate -->|Yes| Run[Schedule and execute one role]
         Gate -->|Review or deny| History[Record the outcome]
@@ -45,6 +48,7 @@ The CLI follows a single task. The Java API adds a **project** containing **work
 | [Role separation and policy checks](#agent-workflow) | Built in | Four agents, role permissions, retry limits and approval requests. Identity verification and an approval inbox are missing. |
 | [Failure classification and responsibility attribution](#planning-and-failure-handling) | Built in | Six outcomes including unknown. Evidence rules cover the example vocabulary. General log diagnosis is missing. |
 | [Selective replanning](#automatic-failure-routing) | Built in | Evidence can trigger a bounded branch revision. The caller dispatches the next action. |
+| [Reasoning and search](#reasoning-workflow) | Host driven | The runtime controls five search strategies, validation, budgets, ranking, replay and proposal routing. The host supplies model calls, verifiers, domain authority and any simulator. |
 | [Hybrid planning](#hybrid-planning-and-attempt-history) | Host driven | Plan-and-Execute and dynamic revision work on stored plans. Applications decompose goals, select local actions and supply open-ended reflection. |
 | [Failure memory and loop detection](#strategy-similarity-failure-memory-and-loop-detection) | Built in | Compare failed methods in context. Require review for similar methods. This memory is scoped to a plan. |
 | [Context and decision validity](#resource-versions-and-cognitive-retries) | Host driven | Track versions, hashes, provenance and transitive impact. Callers must declare external inputs. |
@@ -183,8 +187,190 @@ All modules run in the same process. The runtime coordinates work through Java i
 | [context](agent-runtime/context/) | Tracks resource versions and checks whether prior decisions remain valid. |
 | [decision](agent-runtime/decision/) | Tracks decision provenance and dependencies, analyzes change impact, validates decisions and guards execution. |
 | [recovery](agent-runtime/recovery/) | Owns project and workflow controls, impact assessment, scoped decisions, recovery plans and their execution receipts. |
+| [reasoning](agent-runtime/reasoning/) | Explores, verifies and ranks alternatives for an attached task, then submits one proposal for review. |
 | [sideeffect](agent-runtime/sideeffect/) | Tracks individual operations, evidence, reconciliation and compensation order. |
 | [negotiation](agent-runtime/negotiation/) | Validates messages, enforces budgets and records consensus or escalation. |
+
+## Reasoning workflow
+
+Suppose an invoice service needs a faster calculation. The first proposal skips a line item. It is fast and wrong. A second includes both items. It passes the tests but misses a latency target. Can the service keep the correct calculation and reuse a faster lookup from another branch?
+
+The [reasoning engine](agent-runtime/reasoning/orchestration/ReasoningEngine.java) explores that question. The model supplies candidate artifacts. The runtime controls which questions to ask next and how much to spend. Evidence determines eligibility. The authority reviews a proposal. The normal planner and scheduler still own task execution.
+
+```mermaid
+flowchart TD
+    Task[Attached task and requirements] --> Snapshot[Pin inputs and decision dependencies]
+    Snapshot --> Choose[Select a search strategy]
+    Choose --> Queue[Choose the next branch]
+    Queue --> Budget{Inputs current and budget available?}
+    Budget -->|Yes| Generate[Generate, expand, repair or merge]
+    Generate --> Same{Same verified inputs and content?}
+    Same -->|Yes| Reuse[Reuse prior evaluation and record duplicate]
+    Same -->|No| Check[Validate mandatory constraints]
+    Check -->|Violation| Reject[Keep rejection and repair evidence]
+    Check -->|Pass or unknown| Verify[Collect measured evidence]
+    Verify -->|Incomplete| Pending[Wait for verification]
+    Verify -->|Violation| Reject
+    Verify -->|Verified| Rank[Rank feasible candidates]
+    Rank --> Update[Update graph, costs and eligible branches]
+    Reuse --> Update
+    Reject --> Update
+    Pending --> Update
+    Update --> Stop{Stop searching?}
+    Stop -->|No| Queue
+    Stop -->|Yes| Result[Build result with evidence]
+    Budget -->|No| Result
+    Result -->|Eligible and current| Review[Check task policy and submit for review]
+    Result -->|No safe selection| End[Return reason without a proposal]
+```
+
+### One search, five alternatives
+
+These numbers illustrate a host-provided evaluation. Assume correct totals are mandatory and lower latency is preferred. All metric values are normalized so higher is better. Assume the host requests one expansion of B and allows a merge. The weights in this example are 75% speed and 25% maintainability.
+
+| Candidate | Derived from | Evidence | What happens next |
+| --- | --- | --- | --- |
+| A | Initial generation | Returns 90 instead of 100 | Reject. Keep the failed assertion and ask for a repair. |
+| B | Initial generation | Returns 100. Speed 0.60, maintainability 0.90 | Keep as a verified alternative with utility 0.675. |
+| C | Repair of A | Returns 100. Speed 0.80, maintainability 0.40 | Keep as a verified alternative with utility 0.700. |
+| B2 | Expansion of B | Same total and metrics with a compatible lookup | Keep the verified partial solution at the same depth as C. |
+| D | Merge of B2 and C | Returns 100. Speed 0.85, maintainability 0.80 | Propose D with utility 0.8375 if policy permits. |
+
+If D has only simulation evidence, it cannot win on that evidence alone. If the budget ends before D is verified, C can still be proposed. If only A exists, the search returns no selection. A proposed solution may still be rejected.
+
+### How reasoning fits the runtime
+
+| Existing component | How the reasoning module uses it |
+| --- | --- |
+| [SDLC workflow](agent-runtime/runtime/SdlcWorkflow.java) | `flow.reasoning(project, services)` shares the workflow's task store, registered roles, classifier, planner, policy and negotiation engine. The CLI continues to use the existing deterministic path. |
+| [State manager](agent-runtime/state/StateManager.java) and [context manager](agent-runtime/context/ContextManager.java) | Load the task goal, capture declared values, resource versions and hashes, and detect relevant changes. Task state supplies the goal. A standalone goal service is absent. |
+| [Decision revalidation](agent-runtime/decision/RevalidationEngine.java) | Recheck named parent decisions and their transitive dependencies. A changed task step, declared input, invalid decision or changed policy version invalidates the session. An unrelated resource edit can leave it usable. |
+| [Recovery journal](agent-runtime/recovery/Journal.java) | Store session creation, graph checkpoints, claims, usage, evaluation history and rulings in the existing project stream. PostgreSQL and the in-memory test store use the same optimistic commit contract. |
+| [Failure classifier](agent-runtime/classifier/EvidenceFailureClassifier.java) and [loop detector](agent-runtime/recovery/planning/LoopDetector.java) | Classify supplied diagnostics and stop recurring failures or oscillation. A failed mandatory check can trigger repair. Ambiguous requirements and architecture violations escalate. |
+| [Policy and authority adapter](agent-runtime/reasoning/integration/PolicyEnginePort.java) | Ask the existing planner for the current transition. Check role, task version, approval requirements, bound decisions and sender permission. Route negotiation requests to the existing negotiation engine. |
+| [Artifact manager](agent-runtime/artifact/ArtifactManager.java) and [execution](#execution-reservations-and-external-effects) | The host supplies immutable artifact references and uses authorized verification adapters. No generated code is executed by the search loop. External effects still require the existing execution safeguards. |
+
+### Choosing a strategy
+
+The **frontier** is the list of possible next operations. For example, “repair A” and “expand B” are two entries. An **iteration** processes one candidate attempt. It can take several persisted steps, each with its own reservation.
+
+| Setting | How the search moves | Useful when |
+| --- | --- | --- |
+| `SEQUENTIAL` | Follow one path and preserve structured assumptions, intermediate artifacts and short rationales. | The problem is straightforward or only a few calls are affordable. |
+| `TREE` | Generate siblings, compare a level, expand higher-scoring parents first and prune weak paths. | Several independent approaches are plausible. |
+| `GRAPH` | Consider a merge between the leading feasible candidate and another compatible candidate at the same depth. Preserve both parent IDs and evaluate the new artifact. | Partial solutions can be combined. Matching assumption keys must agree. |
+| `BEAM_TREE` | Wrap tree search with a limit of K parent candidates per level. Pending child slots are generated lazily. | Expanding every branch would cost too much. |
+| `MCTS` | Select a path, expand an untried edge, ask the simulator for a reward and propagate it to ancestors. | A reliable evaluator and meaningful simulation are available. |
+
+`AUTO` uses complexity, composability, uncertainty, budget, evaluator reliability and optional historical success rates supplied in `Problem`. The selector rejects explicit MCTS without adequate simulation support. The configured beam width also caps level-wise expansion. Register a versioned [SearchStrategy](agent-runtime/reasoning/strategy/SearchStrategy.java) or compose a [BeamSearch](agent-runtime/reasoning/strategy/BeamSearch.java) decorator before starting a session. Restoring a session requires the same named strategy.
+
+For MCTS, the selection score is `averageReward + exploration × sqrt(log(parentVisits) / visits)`. Unvisited nodes get priority. High average reward favors paths that performed well. The second term favors less visited paths. A node records visits, accumulated reward and the separate simulation reference. The parent link supplies the parent visit count. Simulation influences exploration. Final ranking still uses verified evaluation metrics.
+
+### What makes a candidate eligible
+
+1. **Pin the evidence boundary.** Supply functional and non-functional requirements, hard and soft constraints, existing decision IDs, dependency keys and versioned settings. Include artifact resource keys among the inputs. The candidate and evaluation both identify the captured snapshot.
+2. **Generate immutable content.** A provider returns an artifact reference, content hash, structured assumptions and a concise rationale. Expansion, repair and merge create new IDs. Keep private model reasoning out of these records.
+3. **Check for duplicates.** The fingerprint includes strategy, input revisions and hashes, constraints, policy, evaluator, weights, candidate hash and assumptions. Within one snapshot, a matching completed evaluation can be reused. For near matches, `DuplicateDetector.withEmbeddings(vectorsByContentHash, threshold)` uses the recovery module's cosine and lexical scorer before evaluation. Supply previously metered embeddings from one model. Similarity alone cannot authorize reuse. A new session can use `reconsider` to verify an existing artifact again without regenerating it.
+4. **Validate hard constraints.** Pure local rules run first. A failure blocks selection even with a perfect score. Unknown or missing checks require evidence. A repairable failure can produce a child. A failed parent remains in the history.
+5. **Verify metrics.** The host can report unit or integration tests, security checks, static analysis, benchmarks, sandbox runs, architecture checks, historical results and semantic assessments. Semantic judgment or simulation alone is insufficient. Critical sessions require an independent verification reference. The collector must verify provenance and artifact content before labeling evidence.
+6. **Rank feasible candidates.** Use `sum(weight × normalized metric)` with named weights totaling one. For cost or latency, the collector converts lower raw values to higher utility. Pareto mode removes candidates that another candidate matches on every objective and beats on at least one. Weighted utility then orders the remaining tradeoffs.
+
+`REJECTED` means a mandatory check failed. `PRUNED` means the search stops expanding that path. A verified pruned candidate may still be the best answer. `PENDING_VERIFICATION` and `STALE` candidates cannot win. A successful path records `GENERATED → VALIDATING → FEASIBLE → EVALUATED → RANKED → SELECTED → PROPOSED`. A proposal records submission independently of the authority's ruling.
+
+### Budget, recovery and safe stopping
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant J as Project journal
+    participant A as Provider or verifier
+    W->>J: Claim one operation and reserve its ceiling
+    alt Stale write or active claim
+        J-->>W: Reload or report busy
+    else Reservation committed
+        J-->>W: Operation ID, limits and deadline
+        W->>A: Invoke once with the reservation
+        A-->>W: Artifact, evidence or simulation plus usage
+        W->>J: Commit actual usage and next checkpoint
+        Note over W,J: A write conflict retries persistence only
+    end
+```
+
+The budget caps input tokens, output tokens, cost in millionths of the configured currency, model calls, tool calls, depth, attempts, branching, beam width and elapsed duration. A root has depth zero. Remaining allowance equals the limit minus consumed and reserved usage. One session admits **one outstanding operation**. Competing workers cannot spend the same allowance. Independent sessions can run concurrently.
+
+A provider must enforce the ceiling and deadline at its destination. A failed call with unknown charges consumes its full reservation. An overrun is recorded and escalated. When a worker disappears, inspect the destination by reservation ID. `replay` reads the checkpoint without model calls, tool calls or approval delivery. A live reservation blocks automatic retry. After investigation, `abandon(sessionId, reservationId, evidence)` charges the full ceiling and closes the uncertain session for review. A new authorization can reconsider the artifact.
+
+| Stop reason | Interpretation |
+| --- | --- |
+| `SUCCESS` | A verified candidate meets the utility target. |
+| `CONVERGED` | Improvement stayed below the threshold for the configured patience window. |
+| `BUDGET_EXHAUSTED` or `TIME_LIMIT_REACHED` | The search hit a limit. An earlier verified candidate can still be proposed. No conclusion follows about unexplored solutions. |
+| `SEARCH_SPACE_EXHAUSTED` | No expansion remains under the depth, pruning and frontier rules. A verified option exists. |
+| `NO_FEASIBLE_CANDIDATE` | The explored candidates failed the mandatory checks and no repair remains. |
+| `STALE_CONTEXT` | Start a fresh session with current inputs. The previous selection cannot be used. |
+| `ESCALATED` | Inspect missing evidence, repeated failures, policy restrictions, unresolved operations or the authority response. |
+| `CANCELLED` | Stop scheduling calls. An outstanding operation still needs settlement. |
+
+### Proposal and authority workflow
+
+```mermaid
+flowchart TD
+    Best[Best verified candidate] --> Gate{Current task transition allowed?}
+    Gate -->|No| Hold[Reject or escalate]
+    Gate -->|Yes| Auth{Registered sender permitted?}
+    Auth -->|No| Hold
+    Auth -->|Yes| Review[Submit proposal with evidence and stable ID]
+    Review --> Recheck{Dependencies and policy still valid?}
+    Recheck -->|No| Hold
+    Recheck -->|Yes| Ruling{Authority ruling}
+    Ruling -->|APPROVE| Approved[Record approval for host handoff]
+    Ruling -->|REJECT| Reject[Record rejection]
+    Ruling -->|REQUEST_REVISION| Change[Host prepares revised inputs]
+    Ruling -->|REQUEST_NEGOTIATION| Negotiation[Open a bounded negotiation]
+    Ruling -->|ESCALATE| Human[Human or domain review]
+```
+
+Search success and authority approval answer different questions. Check both `result.reason()` and `result.decision()`. The [authority port](agent-runtime/reasoning/integration/DecisionAuthorityPort.java) extends the existing sender permission check with a domain ruling. The host must implement an idempotent review using the proposal ID. Approval creates no scheduler command and cannot bypass execution guards. Recheck current state before any later handoff.
+
+### Running a search from Java
+
+Use a task attached as shown in [adaptive recovery](#adaptive-recovery). In this example `flow`, `project` and `backend` already exist. The application supplies a model provider, pure validator, metered evidence collector and decision authority. The [integration tests](src/test/java/reasoning/ReasoningEngineTest.java) provide runnable local implementations. The package imports are omitted for brevity.
+
+```java
+flow.create("reasoning-total", 90, 10, false);
+flow.recovery(project).attach(backend, "reasoning-total");
+var services = new ReasoningServices(provider, validator, collector, null,
+        authority, "policy-v1", new StrategySelector(), new DuplicateDetector());
+var engine = flow.reasoning(project, services);
+var id = UUID.randomUUID();
+var requirements = new ReasoningSession.Requirements(
+        List.of("Sum both items"), List.of("Minimize latency"),
+        Set.of("correct-total"), List.of("Prefer readable code"), Set.of(), "constraints-v1");
+var budget = new ReasoningBudget(new ReasoningBudget.Usage(12000, 6000, 500000, 12, 20),
+        3, 12, 3, 2, Duration.ofMinutes(2));
+var settings = new ReasoningSession.Settings("AUTO", "model-v1", "policy-v1", "checks-v1",
+        "weights-v1", Map.of("speed", 0.75, "maintainability", 0.25), true,
+        0.95, 0.01, 1.41, 5,
+        new ReasoningBudget.Usage(1000, 500, 20000, 1, 0),
+        new ReasoningBudget.Usage(0, 0, 5000, 0, 1),
+        ReasoningBudget.Usage.ZERO,
+        new ReasoningSession.Problem(true, true, 0.6, true, false, Map.of()));
+engine.start(id, TaskIds.from("reasoning-total"), requirements,
+        Set.of("first", "second"), budget, settings);
+var checkpoint = engine.step(id);
+var result = engine.run(id);
+var history = engine.history(id);
+```
+
+After a restart, build the workflow and services against the same store and call `engine.replay(id)` for inspection or `engine.run(id)` to continue. The graph includes parents, assumptions, lifecycle, evaluations and evidence. Use `new ReasoningNodeRepository(control.read()).ancestry(id, candidateId)` to trace a merge. To recheck a previous draft, call `engine.reconsider(newId, new ReasoningSession.Origin(id, candidateId), requirements, inputs, budget, settings)` with a fresh budget and the current requirements.
+
+### Implementation boundaries
+
+- [Domain](agent-runtime/reasoning/domain/), [orchestration](agent-runtime/reasoning/orchestration/) and [persistence](agent-runtime/reasoning/persistence/) implement session state, claims, history and recovery. Checkpoints store the full graph. Large searches need incremental storage or compaction. In-session parallel calls and a global cross-session spending limit are absent.
+- [Generation](agent-runtime/reasoning/generation/) and [evaluation](agent-runtime/reasoning/evaluation/) define trusted adapters. The project includes test doubles. A production model gateway, secure sandbox, benchmark runner, independent verifier and simulation environment must be supplied. The runtime cannot authenticate an arbitrary artifact hash or prove independence from a source label.
+- [Optimization](agent-runtime/reasoning/optimization/) uses content fingerprints and optional host-supplied embeddings. There is no automatic vector index of candidate artifacts. Existing pgvector matching is for recovery strategies. Exact evaluation reuse stays within a single session.
+- [Strategy selection](agent-runtime/reasoning/strategy/) and [integration ports](agent-runtime/reasoning/integration/) allow a future controller to choose a provider, search strategy and budget at session creation. Automatic model tuning, mid-session strategy switching, learned success rates and autonomous revision after a ruling remain open. The host can start a new versioned search after review.
+- `SUPERSEDED` is reserved for explicit replacement. Search preserves older candidates and decisions. Existing decision replacement follows the negotiation lifecycle. A reasoning proposal does not mark an earlier decision superseded.
 
 ## Agent workflow
 
@@ -773,6 +959,7 @@ On first access, the runtime migrates the previous `agent_events` table and init
 | Area | Current capability | Remaining work |
 | --- | --- | --- |
 | Agents and execution | Four deterministic Java agents run the calculation, detect a failed assertion and complete a correction. | Connect an LLM, generate source changes, integrate with Git and run an external project's test suite. |
+| Reasoning and evidence | Iterative search persists candidate ancestry, hard checks, scores, reservations and authority outcomes. | Supply production evidence adapters and model providers. See [implementation boundaries](#implementation-boundaries). |
 | Failure diagnosis and planning | Evidence rules cover six outcomes. Linked failures can revise one recovery branch automatically. | Generalize evidence collection and strategy generation beyond the built-in Developer and Tester alternatives. |
 | Governance and impact | Role permissions and retry limits govern task proposals. The [impact policy](agent-runtime/recovery/Impact.java) scores recovery risks, escalates immediately and delays severity reductions. A critical suspension requires human approval even after severity falls. | Connect reviewer authentication and an approval interface. General task proposal risk scoring remains separate from recovery scoring. |
 | State and execution | PostgreSQL replay restores task progress and recovery records. Reservations, leases and fencing protect result publication. | External services must enforce preconditions and idempotency keys and provide evidence for reconciliation. |
@@ -787,7 +974,9 @@ The default suite injects a [mock strategy vector store](src/test/java/recovery/
 mvn "-Dtest=PgVectorIT" test
 ```
 
-The latest recorded Maven run passed **111 tests** with zero failures, errors or skips. The separate restart check also passed.
+The latest recorded Maven run passed **138 tests**, including **27 reasoning tests**, with zero failures, errors or skips. The separate restart check also passed.
+
+Run `mvn "-Dtest=ReasoningEngineTest,SearchRulesTest" test` for the reasoning suite. It exercises graph merges, repair, duplicates, beam limits, MCTS feedback, authority and policy, concurrent budget claims, weighted and Pareto ranking, context changes and PostgreSQL reconnect.
 
 `mvn clean verify` builds the JAR and tests the normal workflow, policy decisions, dependency invalidation, negotiation rules, budgets, transitive decision invalidation, selective renegotiation, execution guards, provenance, lease transfer, cancellation races, reconciliation, compensation retries, concurrent writers, transaction rollback, schema upgrades, and recovery from every event boundary in the demo.
 

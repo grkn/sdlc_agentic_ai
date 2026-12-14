@@ -33,6 +33,9 @@ public final class SdlcWorkflow {
     private final AgentRegistry agents;
     private final SdlcScheduler scheduler;
     private final AgentRuntime runtime;
+    private final EvidenceFailureClassifier classifier = new EvidenceFailureClassifier();
+    private final SdlcPolicyEngine policy;
+    private final SdlcPlanner planner;
     private final NegotiationEngine negotiations;
     private recovery.planning.RecoveryBudget recoveryBudget;
     private java.util.function.Function<AgentRuntimeState, recovery.RecoveryCoordinator.Advice> advice;
@@ -57,8 +60,17 @@ public final class SdlcWorkflow {
         negotiations = new NegotiationEngine(store, agents);
         states = new StateManager(store);
         scheduler = new SdlcScheduler(states, agents, lease);
-        runtime = new AgentRuntime(new EvidenceFailureClassifier(), new SdlcPlanner(agents),
-                new SdlcPolicyEngine(maxReworks), scheduler, states);
+        planner = new SdlcPlanner(agents);
+        policy = new SdlcPolicyEngine(maxReworks);
+        runtime = new AgentRuntime(classifier, planner, policy, scheduler, states);
+    }
+
+    public reasoning.orchestration.ReasoningEngine reasoning(UUID project,
+            reasoning.integration.ReasoningServices services) {
+        var contexts = new reasoning.integration.ContextManagerPort(states, project);
+        var gate = new reasoning.integration.PolicyEnginePort(contexts, policy, planner, agents,
+                negotiations, services.authority(), services.policyVersion());
+        return new reasoning.orchestration.ReasoningEngine(recovery(project), services, gate, classifier);
     }
 
     public ArtifactManager artifacts(ArtifactStore storage) {
@@ -159,16 +171,13 @@ public final class SdlcWorkflow {
             }
         }
         var event = state.lastEvent();
-        var data = event.payload();
         switch (event.type()) {
             case TASK_CREATED, REQUIREMENT_DEFINED, DESIGN_COMPLETED, CODE_GENERATED -> runtime.plan(state, null);
             case PRODUCT_OWNER_STARTED, ARCHITECT_STARTED, DEVELOPER_STARTED, TEST_STARTED ->
                     scheduler.executePending(state);
             case TEST_FAILED, AGENT_FAILED -> runtime.handleFailure(state, failureContext(state));
             case RETRY_REQUESTED -> scheduler.startRetry(state);
-            case FAILURE_CLASSIFIED -> runtime.plan(state, new FailureClassification(
-                    FailureType.valueOf(data.required("type").asText()), data.required("evidence").asText(),
-                    data.required("recommendedAgent").asText(), data.required("confidence").doubleValue()));
+            case FAILURE_CLASSIFIED -> runtime.plan(state, FailureClassification.fromEvent(event));
             case TEST_PASSED, APPROVAL_REQUESTED, PROPOSAL_REJECTED -> { return state; }
         }
         return states.load(state.taskId());
