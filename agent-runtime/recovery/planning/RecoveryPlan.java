@@ -10,12 +10,19 @@ public record RecoveryPlan(UUID id, int version, Instant started, RecoveryBudget
                            boolean escalated) {
     public enum Kind { CANCEL, RECONCILE, COMPENSATE, REVALIDATE, RENEGOTIATE, REPLAN, REEXECUTE, RESUME, HUMAN_REVIEW }
     public enum Status { RUNNING, DONE, RETRY, ALTERNATIVE, WAITING_FOR_HUMAN, MANUAL, ABORTED }
-    public record Action(UUID id, Kind kind, UUID subject, Set<UUID> prerequisites, Severity severity, String inputVersion) {
+    public record Action(UUID id, Kind kind, UUID subject, Set<UUID> prerequisites, Severity severity, String inputVersion,
+                         String strategy) {
+        public Action(UUID id, Kind kind, UUID subject, Set<UUID> prerequisites, Severity severity, String inputVersion) {
+            this(id, kind, subject, prerequisites, severity, inputVersion, kind.name());
+        }
+
         public Action {
             prerequisites = Set.copyOf(prerequisites);
             Objects.requireNonNull(id);
             Objects.requireNonNull(subject);
             Objects.requireNonNull(kind);
+            if (strategy == null) strategy = kind.name(); // Legacy plans predate explicit strategy names.
+            if (strategy.isBlank()) throw new IllegalArgumentException("Strategy required");
             Objects.requireNonNull(severity);
             if (inputVersion.isBlank()) throw new IllegalArgumentException("Input version required");
         }

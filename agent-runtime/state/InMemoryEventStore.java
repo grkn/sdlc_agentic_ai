@@ -44,7 +44,25 @@ public final class InMemoryEventStore implements EventStore, ExecutionReservatio
 
     public InMemoryEventStore() { this(Clock.systemUTC()); }
 
-    public InMemoryEventStore(Clock clock) { this.clock = clock; }
+    private final recovery.planning.StrategyVectorStore vectors;
+
+    public InMemoryEventStore(Clock clock) { this(clock, null); }
+
+    public InMemoryEventStore(Clock clock, recovery.planning.StrategyVectorStore vectors) {
+        this.clock = clock;
+        this.vectors = vectors;
+    }
+
+    @Override
+    public void indexStrategies(UUID project, Set<String> strategies) {
+        if (vectors != null) vectors.index(project, strategies);
+    }
+
+    @Override
+    public Map<String, Double> similarities(UUID project, String query, Set<String> candidates) {
+        return vectors == null ? recovery.RecoveryStore.super.similarities(project, query, candidates)
+                : vectors.scores(project, query, candidates);
+    }
 
     @Override
     public synchronized Optional<ExecutionReservation> reservation(UUID executionId) {

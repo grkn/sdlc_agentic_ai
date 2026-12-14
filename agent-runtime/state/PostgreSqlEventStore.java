@@ -43,10 +43,26 @@ public final class PostgreSqlEventStore implements EventStore, ExecutionReservat
 
     private static final ObjectMapper JSON = new ObjectMapper().registerModule(new JavaTimeModule());
     private final Connection connection;
+    private final recovery.planning.StrategyVectorStore embeddings;
+
+    @Override
+    public synchronized void indexStrategies(UUID project, java.util.Set<String> strategies) {
+        embeddings.index(project, strategies);
+    }
+
+    @Override
+    public synchronized java.util.Map<String,Double> similarities(UUID project, String query, java.util.Set<String> candidates) {
+        return embeddings.scores(project, query, candidates);
+    }
 
     /** The caller owns this worker's connection and closes it before shutting down the server. */
     public PostgreSqlEventStore(Connection connection) {
+        this(connection, new PostgresEmbeddings(connection));
+    }
+
+    public PostgreSqlEventStore(Connection connection, recovery.planning.StrategyVectorStore embeddings) {
         this.connection = connection;
+        this.embeddings = java.util.Objects.requireNonNull(embeddings);
         try {
             if (!connection.getAutoCommit()) {
                 throw new IllegalArgumentException("Event writes require an auto-commit connection");

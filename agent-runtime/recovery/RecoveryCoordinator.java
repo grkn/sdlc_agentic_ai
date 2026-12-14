@@ -1,6 +1,8 @@
 package recovery;
 
 import classifier.FailureType;
+import classifier.FailureContext;
+import classifier.EvidenceFailureClassifier;
 import decision.*;
 import domain.*;
 import execution.*;
@@ -19,8 +21,20 @@ import recovery.Impact.Severity;
 /** A short-lived journal per command. External handlers run only after a successful claim commit. */
 public final class RecoveryCoordinator {
     public record Incident(UUID task, String resource, UUID change, ImpactGraph.Report report, UUID plan) {}
-    public record Result(FailureType failure, String evidence) {
-        public Result { if (evidence.isBlank()) throw new IllegalArgumentException("Missing receipt"); }
+    public record Result(FailureType failure, String evidence, List<String> references, FailureContext context) {
+        public Result(FailureType failure, String evidence, List<String> references) {
+            this(failure, evidence, references, null);
+        }
+        public static Result failed(FailureContext context, List<String> references) {
+            String evidence = String.join("\n", context.evidence());
+            return new Result(null, evidence.isBlank() ? "No diagnostic evidence" : evidence, references, context);
+        }
+        public Result(FailureType failure, String evidence) { this(failure, evidence, List.of(evidence)); }
+        public Result {
+            if (context != null && failure != null) throw new IllegalArgumentException("Conflicting diagnoses");
+            references = List.copyOf(references);
+            if (evidence.isBlank()) throw new IllegalArgumentException("Missing receipt");
+        }
     }
     public record Advice(Severity estimate, int business, int sensitivity, int cost,
                          boolean criticalLoss, List<String> evidence) {
@@ -56,6 +70,8 @@ public final class RecoveryCoordinator {
         this.executions = executions;
         this.negotiations = negotiations;
     }
+
+    public planner.HybridPlanner hybrid() { return new planner.HybridPlanner(this, new StateManager(store)); }
 
     public Journal read() { return new Journal(ledger, project, clock, UUID.randomUUID()); }
     public <T> T write(UUID cause, Function<Journal,T> command) {
@@ -130,6 +146,14 @@ public final class RecoveryCoordinator {
             var actions = actions(j, task, report, receipts, assessment.effective(), change);
             UUID planId = previous == null ? Journal.key("plan/" + incidentId + "/" + change) : previous.plan();
             var plan = j.find(planId, RecoveryPlan.class);
+            if (plan.isPresent()) {
+                actions = actions.stream().map(a -> {
+                    var old = plan.get().actions().get(a.id());
+                    if (old == null || old.kind() != a.kind() || !old.inputVersion().equals(a.inputVersion())) return a;
+                    return new RecoveryPlan.Action(a.id(), a.kind(), a.subject(), a.prerequisites(),
+                            a.severity(), a.inputVersion(), old.strategy());
+                }).toList();
+            }
             if (plan.isEmpty() || previous == null || !new HashSet<>(plan.get().actions().values()).containsAll(actions)
                     || !previous.report().equals(report)) planner(j).plan(planId, budget, actions);
             var incident = new Incident(task, resource, change, report, planId);
@@ -200,7 +224,16 @@ public final class RecoveryCoordinator {
     }
 
     public RecoveryPlan dispatch(UUID planId, UUID key, Function<RecoveryPlan.Action, Result> handler) {
-        var plan = write(planId, j -> planner(j).claim(planId, Set.of(key)));
+        return dispatch(read().require(planId, RecoveryPlan.class), key, handler);
+    }
+
+    public RecoveryPlan dispatch(RecoveryPlan expected, UUID key, Function<RecoveryPlan.Action, Result> handler) {
+        var planId = expected.id();
+        var plan = write(planId, j -> {
+            if (!j.require(planId, RecoveryPlan.class).equals(expected))
+                throw new IllegalStateException("Stale local action selection");
+            return planner(j).claim(planId, Set.of(key));
+        });
         var claim = plan.results().get(key);
         if (plan.escalated() || claim.status() != Status.RUNNING) return plan;
         return record(planId, key, claim.attemptId(), invoke(plan.actions().get(key), handler));
@@ -235,9 +268,12 @@ public final class RecoveryCoordinator {
 
     /** Retry receipt persistence only. Never repeat a destination call after a journal conflict. */
     public RecoveryPlan record(UUID plan, UUID key, UUID attempt, Result result) {
+        var diagnosis = result.context() == null ? null : new EvidenceFailureClassifier().classify(result.context());
         for (int retry = 0; ; retry++) {
             try {
-                return write(attempt, j -> planner(j).finish(plan, key, attempt, result.failure(), result.evidence()));
+                return write(attempt, j -> diagnosis == null
+                        ? planner(j).finish(plan, key, attempt, result.failure(), result.evidence(), result.references())
+                        : planner(j).finishClassified(plan, key, attempt, diagnosis, result.evidence(), result.references()));
             } catch (ConcurrencyConflictException conflict) {
                 if (retry >= 4) throw conflict;
             }

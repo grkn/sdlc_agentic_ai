@@ -15,6 +15,10 @@ import execution.SdlcScheduler;
 import execution.ExecutionCoordinator;
 import execution.ExecutionReservation;
 import java.util.List;
+import java.util.UUID;
+import recovery.RecoveryCoordinator;
+import recovery.RecoveryCoordinator.Result;
+import recovery.planning.RecoveryPlan;
 import java.util.Map;
 import decision.ExecutionGuard;
 import negotiation.NegotiationEngine;
@@ -113,6 +117,36 @@ public final class SdlcWorkflow {
 
     public AgentRuntimeState step(String taskId) {
         return advance(load(taskId));
+    }
+
+    /** Run one attached task up to a new failure or a terminal boundary under a committed plan claim. */
+    public RecoveryPlan dispatchTask(UUID project, UUID planId, UUID key) {
+        var control = recovery(project);
+        var journal = control.read();
+        var plan = journal.require(planId, RecoveryPlan.class);
+        var action = plan.actions().get(key);
+        if (action == null || action.kind() != RecoveryPlan.Kind.REPLAN ||
+                !((recovery.RecoveryStore) states.eventStore()).projectOf(action.subject()).filter(project::equals).isPresent())
+            throw new IllegalArgumentException("Expected a task planning action in this project");
+        if (!new recovery.Hierarchy(journal).holds(action.subject()).isEmpty())
+            throw new IllegalStateException("Suspended task");
+        return control.dispatch(plan, key, a -> runTaskAttempt(a.subject()));
+    }
+
+    private Result runTaskAttempt(UUID task) {
+        var state = states.load(task);
+        while (true) {
+            var next = advance(state);
+            var event = next.lastEvent();
+            var references = List.of(event.eventId().toString());
+            if (event.type() == EventType.TEST_PASSED)
+                return new Result(null, "Test passed", references);
+            if (event.type() == EventType.TEST_FAILED || event.type() == EventType.AGENT_FAILED)
+                return Result.failed(failureContext(next), references);
+            if (next.agentState().version() == state.agentState().version())
+                return new Result(FailureType.UNKNOWN, "Task stopped at " + event.type(), references);
+            state = next;
+        }
     }
 
     private AgentRuntimeState advance(AgentRuntimeState state) {

@@ -23,7 +23,8 @@ import static sideeffect.SideEffect.Source.*;
 class AdaptiveRecoveryTest {
     final UUID project = UUID.randomUUID(), workflow = UUID.randomUUID(), sibling = UUID.randomUUID();
     final UUID task = TaskIds.from("invoice"), other = TaskIds.from("shipping");
-    final InMemoryEventStore store = new InMemoryEventStore();
+    final MockStrategyVectorStore vectors = new MockStrategyVectorStore();
+    final InMemoryEventStore store = new InMemoryEventStore(Clock.systemUTC(), vectors);
     final SdlcWorkflow flow = new SdlcWorkflow(store);
     final RecoveryCoordinator coordinator = flow.recovery(project);
     final RecoveryBudget budget = new RecoveryBudget(8, 2, 2, 50, Duration.ofMinutes(10));
@@ -41,6 +42,88 @@ class AdaptiveRecoveryTest {
         });
         coordinator.attach(workflow, "invoice");
         coordinator.attach(sibling, "shipping");
+    }
+
+    @Test void failedTaskReplansOnlyItsBranchAndResumesThroughTaskPolicy() {
+        flow.create("total", 90, 10, true);
+        coordinator.attach(workflow, "total");
+        var total = TaskIds.from("total");
+        var plan = UUID.randomUUID();
+        var child = UUID.randomUUID();
+        var leaf = UUID.randomUUID();
+        coordinator.write(plan, j -> coordinator.planner(j).plan(plan, budget, List.of(
+                new Action(total, Kind.REPLAN, total, Set.of(), LOW, "v1"),
+                new Action(other, Kind.REPLAN, other, Set.of(), LOW, "v1"),
+                new Action(child, Kind.REVALIDATE, task, Set.of(total), LOW, "v1"),
+                new Action(leaf, Kind.REVALIDATE, task, Set.of(child), LOW, "v1"))));
+        var original = flow.dispatchTask(project, plan, other);
+        var revised = flow.dispatchTask(project, plan, total);
+        assertEquals(2, revised.version());
+        assertEquals(original.results().get(other), revised.results().get(other));
+        assertEquals(2, revised.attempts());
+        assertTrue(revised.actions().get(total).strategy().contains("Developer"));
+        assertEquals(List.of(revised.actions().get(total)), revised.ready(Instant.now()));
+        var route = coordinator.read().all(RecoveryPlanner.FailureRoute.class).findFirst().orElseThrow();
+        assertEquals(Set.of(total, child, leaf), route.affected());
+        assertEquals(FailureType.IMPLEMENTATION_ERROR, route.diagnosis().type());
+        assertEquals("REPLANNED", route.outcome());
+        var restarted = new SdlcWorkflow(store);
+        var after = restarted.dispatchTask(project, plan, total);
+        assertTrue(after.done(total));
+        assertEquals(1, restarted.load("total").agentState().retryCount());
+        assertEquals(List.of(after.actions().get(child)), after.ready(Instant.now()));
+    }
+
+    private RecoveryCoordinator.Result diagnostic(String evidence) {
+        return RecoveryCoordinator.Result.failed(new classifier.FailureContext(100, 90, List.of(evidence)), List.of("log"));
+    }
+
+    @Test void duplicateDiagnosticIsIdempotentAndRepeatedRepairStops() {
+        var plan = UUID.randomUUID();
+        var failed = diagnostic("Test contradicts requirement");
+        coordinator.write(plan, j -> coordinator.planner(j).plan(plan, budget, List.of(
+                new Action(task, Kind.REVALIDATE, task, Set.of(), LOW, "v1"),
+                new Action(other, Kind.REVALIDATE, other, Set.of(), LOW, "v1"))));
+        var claimed = coordinator.write(plan, j -> coordinator.planner(j).claim(plan, Set.of(task, other)));
+        var attempt = claimed.results().get(task).attemptId();
+        var revised = coordinator.record(plan, task, attempt, failed);
+        assertEquals(claimed.results().get(other), revised.results().get(other));
+        assertTrue(revised.actions().get(task).strategy().contains("Tester"));
+        assertEquals(revised, coordinator.record(plan, task, attempt, failed));
+        assertThrows(IllegalStateException.class, () -> coordinator.record(plan, task, attempt, diagnostic("unknown")));
+        var stopped = coordinator.dispatch(plan, task, a -> failed);
+        assertEquals(2, stopped.version());
+        assertEquals(Status.WAITING_FOR_HUMAN, stopped.results().get(task).status());
+        assertEquals(2, coordinator.read().all(RecoveryPlanner.FailureRoute.class).count());
+    }
+
+    @Test void policyDenialPersistsFailureWithoutDispatchingAReplacement() {
+        var plan = UUID.randomUUID();
+        var control = new RecoveryCoordinator(store, project, flow.executions(), flow.negotiations(),
+                Clock.systemUTC(), Duration.ofMinutes(1), new Impact.DefaultPolicy(),
+                a -> a.strategy().equals("original"), (actions, tokens) -> RecoveryPlanner.Proposal.none());
+        control.write(plan, j -> control.planner(j).plan(plan, budget, List.of(
+                new Action(task, Kind.REPLAN, task, Set.of(), LOW, "v1", "original"))));
+        var waiting = control.dispatch(plan, task, a -> diagnostic("Test contradicts requirement"));
+        assertEquals(1, waiting.version());
+        assertEquals(Status.WAITING_FOR_HUMAN, waiting.results().get(task).status());
+        assertEquals("POLICY_DENIED", control.read().all(RecoveryPlanner.FailureRoute.class)
+                .findFirst().orElseThrow().outcome());
+    }
+
+    @Test void diagnosisHonorsRiskAndReplanLimits() {
+        var plan = UUID.randomUUID();
+        coordinator.write(plan, j -> coordinator.planner(j).plan(plan,
+                new RecoveryBudget(8, 0, 2, 50, Duration.ofMinutes(1)), List.of(
+                new Action(task, Kind.REPLAN, task, Set.of(), LOW, "v1"),
+                new Action(other, Kind.REPLAN, other, Set.of(), CRITICAL, "v1"))));
+        var waiting = coordinator.dispatch(plan, other, a -> diagnostic("Test contradicts requirement"));
+        assertEquals(Status.WAITING_FOR_HUMAN, waiting.results().get(other).status());
+        var retry = coordinator.dispatch(plan, task, a -> diagnostic("Infrastructure unavailable"));
+        assertEquals(Status.RETRY, retry.results().get(task).status());
+        var exhausted = coordinator.dispatch(plan, task, a -> diagnostic("Test contradicts requirement"));
+        assertTrue(exhausted.escalated());
+        assertEquals(1, exhausted.version());
     }
 
     Journal at(long seconds) {
@@ -162,6 +245,131 @@ class AdaptiveRecoveryTest {
 
     Action action(UUID key, Set<UUID> needs, String revision) {
         return new Action(key, Kind.REVALIDATE, task, needs, LOW, revision);
+    }
+
+    @Test void hybridPlanningUsesFeedbackAndRejectsAnIdenticalFailedApproach() {
+        var hybrid = coordinator.hybrid();
+        var id = UUID.randomUUID();
+        var plan = hybrid.plan(id,budget,(w,t) -> List.of(
+                new Action(t.task(),Kind.REVALIDATE,t.task(),Set.of(),LOW,"v1","Kafka + Saga")));
+        assertEquals(2,plan.actions().size());
+        assertEquals(2,hybrid.global().workflows().size());
+        var observed = hybrid.step(id,o -> task,a -> new RecoveryCoordinator.Result(
+                FailureType.IMPLEMENTATION_ERROR,"Broker refused " + UUID.randomUUID(),List.of("log/1")));
+        var attempt = observed.reflection().attempts().getFirst();
+        assertEquals(AttemptOutcome.FAILED,attempt.outcome());
+        assertEquals(List.of("log/1"),attempt.evidenceReferences());
+        assertEquals(Set.of(task),observed.reflection().alternativesRequired());
+        assertEquals(1L,observed.reflection().failureCounts().get(attempt.failureSignature()));
+        var same = assertThrows(RepeatedStrategyException.class,
+                () -> hybrid.revise(observed,Map.of(task,"  KAFKA  +   saga ")));
+        assertEquals(attempt,same.previous());
+        var revised = hybrid.revise(observed,Map.of(task,"Transactional outbox"));
+        assertEquals(2,revised.version());
+        assertThrows(IllegalStateException.class, () -> hybrid.revise(observed,Map.of(task,"Another strategy")));
+        var after = hybrid.step(id,o -> task,a -> new RecoveryCoordinator.Result(null,"fixed"));
+        assertEquals(other,after.ready().getFirst().id());
+        var completed = hybrid.step(id,o -> other,a -> new RecoveryCoordinator.Result(null,"verified"));
+        assertTrue(completed.plan().complete());
+        var latest = completed.reflection().attempts().getLast();
+        assertEquals(AttemptOutcome.SUCCEEDED,latest.outcome());
+        assertNotEquals(attempt.strategyFingerprint(),latest.strategyFingerprint());
+        assertEquals(attempt.contextFingerprint(),latest.contextFingerprint());
+    }
+
+    @Test void semanticRepeatRequiresReviewEvenWithANewActionIdButNewInputsAreAllowed() {
+        var id = UUID.randomUUID();
+        vectors.cosine = 0.95;
+        var original = new Action(task,Kind.REVALIDATE,task,Set.of(),LOW,"schema-v1","Kafka + Saga");
+        coordinator.write(id,j -> coordinator.planner(j).plan(id,budget,List.of(original)));
+        coordinator.dispatch(id,task,a -> new RecoveryCoordinator.Result(FailureType.TEST_DEFECT,"contract mismatch"));
+        var revised = new Action(UUID.randomUUID(),Kind.REVALIDATE,task,Set.of(),LOW,"schema-v1",
+                "Use the Saga pattern with Apache Kafka");
+        var held = coordinator.write(id,j -> coordinator.planner(j).plan(id,budget,List.of(revised)));
+        assertEquals(Status.WAITING_FOR_HUMAN,held.results().get(revised.id()).status());
+        assertTrue(held.ready(Instant.now()).isEmpty());
+        assertEquals(Set.of(original.strategy(), revised.strategy()),vectors.indexed.get(project));
+        assertEquals(List.of(new MockStrategyVectorStore.Query(project,revised.strategy(),Set.of(original.strategy()))),
+                vectors.queries);
+        assertFalse(coordinator.read().require(held.results().get(revised.id()).attemptId(),
+                FailureMemory.Review.class).match().equivalent());
+        var different = new Action(revised.id(),revised.kind(),task,Set.of(),LOW,"schema-v2",revised.strategy());
+        assertEquals(3,coordinator.write(id,j -> coordinator.planner(j).plan(id,budget,List.of(different))).version());
+        assertEquals(1,vectors.queries.size());
+        assertFalse(SemanticStrategySimilarity.compare("Use Kafka without Saga",original.strategy(),0.99).equivalent());
+        assertFalse(SemanticStrategySimilarity.compare("A then B","B then A",0.99).equivalent());
+    }
+
+    @Test void repeatedFailurePausesOnlyTheAffectedBranchUntilHumanReview() {
+        var id = UUID.randomUUID();
+        var hybrid = coordinator.hybrid();
+        var setup = new RecoveryBudget(12,6,1,0,Duration.ofMinutes(1));
+        hybrid.plan(id,setup,(workflow,goal) -> List.of(
+                new Action(goal.task(),Kind.REVALIDATE,goal.task(),Set.of(),LOW,"v1","method-1")));
+        for (int i=1; i<=3; i++) {
+            var observed = hybrid.step(id,obs -> task,a -> new RecoveryCoordinator.Result(
+                    FailureType.IMPLEMENTATION_ERROR,"Invalid message " + UUID.randomUUID(),List.of("log/"+a.strategy())));
+            if (i < 3) hybrid.revise(observed,Map.of(task,"method-"+(i+1)));
+        }
+        var control = new SdlcWorkflow(store).recovery(project);
+        var current = control.hybrid().observe(id);
+        assertEquals(Map.of(task,LoopDetector.Signal.REPEATED_FAILURE),current.reflection().activeLoops());
+        assertEquals(List.of(3L),List.copyOf(current.reflection().failureCounts().values()));
+        assertEquals(3,current.reflection().memory().size());
+        assertEquals(List.of("log/method-3"),current.reflection().memory().getLast().evidence());
+        assertEquals(Status.WAITING_FOR_HUMAN,current.plan().results().get(task).status());
+        assertThrows(IllegalStateException.class, () -> control.write(id,j -> control.planner(j).plan(id,setup,
+                List.of(action(other,Set.of(),"v3")))));
+        assertTrue(control.dispatch(id,other,a -> new RecoveryCoordinator.Result(null,"ok")).done(other));
+        control.write(id,j -> control.planner(j).human(id,task,Status.RETRY,"owner","verified correction"));
+        assertTrue(control.hybrid().observe(id).reflection().activeLoops().isEmpty());
+        var after = control.dispatch(id,task,a -> new RecoveryCoordinator.Result(FailureType.IMPLEMENTATION_ERROR,
+                "Invalid message " + UUID.randomUUID()));
+        assertEquals(Status.ALTERNATIVE,after.results().get(task).status());
+    }
+
+    @Test void detectsOscillatingFailuresAndIgnoresUnrelatedHistory() {
+        assertEquals(LoopDetector.Signal.NONE,LoopDetector.detect(List.of("x","y","x")));
+        assertEquals(LoopDetector.Signal.OSCILLATION,LoopDetector.detect(List.of("z","x","y","x","y")));
+        assertEquals(LoopDetector.Signal.OSCILLATION,LoopDetector.detect(List.of("a","b","c","a","b","c")));
+        var id = UUID.randomUUID();
+        coordinator.write(id,j -> coordinator.planner(j).plan(id,budget,List.of(action(task,Set.of(),"v1"))));
+        for (int i=0; i<4; i++) coordinator.dispatch(id,task,a ->
+                new RecoveryCoordinator.Result(FailureType.INFRASTRUCTURE_ERROR,"timeout"));
+        var observation = coordinator.hybrid().observe(id);
+        assertEquals(4,observation.reflection().memory().size());
+        assertTrue(observation.reflection().activeLoops().isEmpty());
+        assertEquals(Status.RETRY,observation.plan().results().get(task).status());
+    }
+
+    @Test void fingerprintsIgnoreGeneratedIdsAndOrderButRetainContextAndErrorCodes() {
+        var a = action(task,Set.of(),"v1");
+        var b = action(other,Set.of(task),"v2");
+        var x = action(UUID.randomUUID(),Set.of(),"v1");
+        var y = action(UUID.randomUUID(),Set.of(x.id()),"v2");
+        var first = PlanFingerprints.of(Map.of(task,a,other,b));
+        var second = PlanFingerprints.of(Map.of(y.id(),y,x.id(),x));
+        assertEquals(first,second);
+        var changed = PlanFingerprints.of(Map.of(task,a,other,action(other,Set.of(task),"v3")));
+        assertEquals(first.strategy(),changed.strategy());
+        assertNotEquals(first.context(),changed.context());
+        var type = FailureType.TEST_DEFECT;
+        var signature = PlanFingerprints.failure(type,a,"Error 400 " + UUID.randomUUID() + " 2026-12-13T11:10:09Z");
+        assertEquals(signature,PlanFingerprints.failure(type,x,"ERROR  400 " + UUID.randomUUID() + " 2026-12-13T11:14:19Z"));
+        assertNotEquals(signature,PlanFingerprints.failure(type,x,"Error 401 " + UUID.randomUUID() + " 2026-12-13T11:14:19Z"));
+    }
+
+    @Test void transientFailureRemainsRetryableAndDoesNotDuplicateEvidence() {
+        var id = UUID.randomUUID();
+        coordinator.write(id,j -> coordinator.planner(j).plan(id,budget,List.of(action(task,Set.of(),"v1"))));
+        var failed = coordinator.dispatch(id,task,a -> new RecoveryCoordinator.Result(FailureType.INFRASTRUCTURE_ERROR,"timeout"));
+        coordinator.record(id,task,failed.results().get(task).attemptId(),
+                new RecoveryCoordinator.Result(FailureType.INFRASTRUCTURE_ERROR,"timeout"));
+        assertEquals(AttemptOutcome.RUNNING,coordinator.hybrid().observe(id).reflection().attempts().getFirst().outcome());
+        assertTrue(coordinator.dispatch(id,task,a -> new RecoveryCoordinator.Result(null,"online")).complete());
+        var history = coordinator.hybrid().observe(id).reflection().attempts();
+        assertEquals(1,history.size());
+        assertEquals(List.of("timeout","online"),history.getFirst().evidenceReferences());
     }
 
     @Test void replanPreservesOnlyUnaffectedResultsAndBudget() {

@@ -35,6 +35,10 @@ public final class Journal {
     }
 
     public UUID project() { return project; }
+    public void indexStrategies(Set<String> strategies) { store.indexStrategies(project, strategies); }
+    public Map<String,Double> similarities(String query, Set<String> candidates) {
+        return store.similarities(project, query, candidates);
+    }
     public Instant now() { return now; }
     public long version(UUID id) { return latest.containsKey(id) ? latest.get(id).sequence() : 0; }
 

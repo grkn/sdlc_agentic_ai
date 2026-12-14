@@ -4,7 +4,95 @@ SDLC Agent Runtime coordinates four agents through a software development task. 
 
 The project is a **Java 21 modular monolith** packaged as one executable JAR. Embedded PostgreSQL stores the event history so a later process can resume the task. The demo uses deterministic Java agents and a two-item calculation to exercise the full workflow.
 
-[Quick start](#quick-start) · [Architecture](#architecture) · [Agent workflow](#agent-workflow) · [Adaptive recovery](#adaptive-recovery) · [Implementation status](#implementation-status) · [Verification](#verification)
+[Quick start](#quick-start) · [What works today](#what-works-today) · [Missing architecture](#missing-architecture) · [Modules](#architecture) · [Agent workflow](#agent-workflow) · [Automatic failure routing](#automatic-failure-routing) · [Verification](#verification)
+
+## Architecture at a glance
+
+Start with three questions. **What should happen next?** The planner proposes work. **May it run?** Policy and execution checks decide. **What actually happened?** The runtime records evidence so another process can continue.
+
+```mermaid
+flowchart TD
+    User[CLI or Java application] --> Runtime
+    subgraph App[One Java process]
+        Runtime[Load the task] --> Planner[Choose the next action]
+        Planner --> Gate{Permitted?}
+        Gate -->|Yes| Run[Schedule and execute one role]
+        Gate -->|Review or deny| History[Record the outcome]
+        Run --> History
+        Run -->|Failure evidence| Classify[Identify the likely cause and responsible role]
+        Classify --> Planner
+        Classify -->|Linked recovery action| Revise[Revise the affected branch or pause it]
+        Revise --> History
+        Change[Changed input] --> Impact[Trace decisions and affected work]
+        Impact --> Revise
+    end
+    History --> DB[(PostgreSQL)]
+    DB -->|Replay| Runtime
+    Run -.-> Files[Local or MinIO artifacts]
+    Revise -.-> Vectors[(PostgreSQL with pgvector)]
+```
+
+The CLI follows a single task. The Java API adds a **project** containing **workflows**, each owning **tasks**. A **plan** lists actions and their prerequisites. A **receipt** records the result of one attempt. An arrow from A to B in a plan means B needs A to finish first.
+
+### What works today
+
+**Built in** means the runtime implements the behavior. **Host driven** means the Java API provides part of the flow and the application calling it supplies the rest. **Missing** means there is no working implementation here. These labels describe the scope of this repository.
+
+| Architectural principle | Support | Where the boundary falls |
+| --- | --- | --- |
+| [Modular monolith](#architecture) | Built in | Java packages share one process and deployment. No distributed service mesh or agent message broker. |
+| [Event sourcing and optimistic concurrency](#event-history-and-recovery) | Built in | Replay ordered events. Reject stale writes. Recovery commands use a separate project journal. No periodic task snapshots or stream compaction. |
+| [Role separation and policy checks](#agent-workflow) | Built in | Four agents, role permissions, retry limits and approval requests. Identity verification and an approval inbox are missing. |
+| [Failure classification and responsibility attribution](#planning-and-failure-handling) | Built in | Six outcomes including unknown. Evidence rules cover the example vocabulary. General log diagnosis is missing. |
+| [Selective replanning](#automatic-failure-routing) | Built in | Evidence can trigger a bounded branch revision. The caller dispatches the next action. |
+| [Hybrid planning](#hybrid-planning-and-attempt-history) | Host driven | Plan-and-Execute and dynamic revision work on stored plans. Applications decompose goals, select local actions and supply open-ended reflection. |
+| [Failure memory and loop detection](#strategy-similarity-failure-memory-and-loop-detection) | Built in | Compare failed methods in context. Require review for similar methods. This memory is scoped to a plan. |
+| [Context and decision validity](#resource-versions-and-cognitive-retries) | Host driven | Track versions, hashes, provenance and transitive impact. Callers must declare external inputs. |
+| [Negotiation and selective renegotiation](#structured-negotiation) | Host driven | Enforce participants, authority, consensus, deduplication, rounds, tokens and deadlines. The host supplies messages and drives replacement sessions. |
+| [Artifact storage](#artifact-storage) | Built in | Store versioned outputs separately and verify their content. A MinIO deployment is optional. |
+| [Execution safety](#execution-reservations-and-external-effects) | Host driven | Reservations, leases and version checks protect local writes. External destinations must enforce conditional writes and deduplication. |
+| [Impact, suspension and recovery](#adaptive-recovery) | Host driven | Scope holds, escalate critical risk, delay downgrades and preserve independent work. Recovery scans need scheduler steps or a timer. |
+| [Compensation and reconciliation](#recovery-actions-and-effect-receipts) | Host driven | Track intended and applied effects by step, verify unknown outcomes and order undo operations. Tool adapters perform external work. |
+| [Production autonomy and operations](#missing-architecture) | Missing | No unattended end-to-end engineering pipeline, general workflow resume service or production control plane. |
+
+### Follow a changed requirement
+
+Suppose the accepted invoice total changes. A decision can become stale while a payment has already been sent. **Decision validity, execution cancellation and compensation have independent lifecycles.** A stale decision alone gives no evidence that money moved.
+
+```mermaid
+flowchart TD
+    A[Requirement revision changes] --> B{Did this decision use it?}
+    B -->|No| C[Keep the decision]
+    B -->|Yes| D[Trace dependent decisions and executions]
+    D --> E[Block use of stale decisions]
+    D --> F{Execution state}
+    F -->|Pending or reserved| G[Cancel or invalidate reservation]
+    F -->|Running| H[Cancel safely or monitor completion]
+    F -->|Unknown| I[Ask destination what happened]
+    F -->|Completed| J[Revalidate result and effects]
+    I -->|Applied| J
+    J -->|Invalid effect| K[Compensate if safe or reconcile]
+    D --> L[Ask relevant participants to review artifacts]
+    L -->|Verified KEEP| M[Stop propagation on that path]
+    L -->|Replacement needed| N[Reassess dependent work]
+```
+
+The agent declares reversibility. A dependency graph can suggest an effect. Destination evidence establishes what was applied. A critical impact suspends the workflow. A narrower hold lets independent work continue. See [decision dependencies](#decision-dependencies-and-selective-renegotiation), [stop strategies](#choosing-a-stop-strategy) and [impact review](#impact-and-review).
+
+### Missing architecture
+
+The following flows show gaps and possible extension points. They are outside the current implementation.
+
+| Area | Missing flow |
+| --- | --- |
+| Autonomous engineering | Product brief → generated backlog → repository changes in an isolated workspace → real build and tests → pull request |
+| Model infrastructure | Prompt registry → provider and model routing → structured output validation → quality evaluation and cost reporting |
+| General knowledge retrieval | Ingest documents → index permission-aware chunks → retrieve supporting passages → cite sources. Current vectors compare planning strategies. |
+| Continuous recovery | Background change detection → automatic participant invitations → accepted replacement → verified release of holds → general workflow resume |
+| Distributed scheduling | Durable work queue → priority and capacity allocation → worker recovery → dead-letter handling. Global cost budgets, deadlock detection and circuit breakers are also missing. |
+| External delivery | Transactional outbox → destination deduplication → independent delivery confirmation. A local commit cannot guarantee exactly-once external effects. |
+| Operations and access | Authenticated API → tenant isolation → reviewer dashboard → end-to-end traces, metrics and alerts |
+| Cross-project orchestration | A change in one project → authorized dependency lookup in another project → coordinated recovery across owners |
 
 ## Project overview
 
@@ -528,6 +616,99 @@ The default [impact policy](agent-runtime/recovery/Impact.java) weights dependen
 
 Escalation takes effect immediately. Reductions require five stable minutes by default. High severity holds affected tasks. Critical severity suspends at least the owning workflow and reaches the project for cross-workflow impact. Even after stabilization, `control.impact(journal).approve(target, reviewer, evidence)` is required to clear a critical hold. Other outstanding holds remain in force. Scanning runs on enabled steps or explicit calls. Idle projects need a host timer.
 
+### Automatic failure routing
+
+Imagine two tasks in the same plan. Shipping has passed. Invoice totals 90 when the requirement and design both say 100. Publishing the invoice depends on that calculation. Running shipping again would add cost without correcting the invoice.
+
+```mermaid
+flowchart LR
+    A[Invoice returns 90] --> B[Compare requirement, design and actual result]
+    B --> C[Implementation error]
+    C --> D{Safe alternative available?}
+    D -->|Yes| E[Plan v2 assigns Developer rework]
+    D -->|No| F[Pause for review or escalate]
+    E --> G[Next dispatch fixes and tests invoice]
+    G -->|Pass| H[Publishing becomes ready]
+    S[Shipping already passed] --> T[Keep original receipt in v2]
+```
+
+The failed action identifies the starting point. The runtime follows prerequisite links forward to find every action that depends on it. It changes the failed method and preserves the action ID, subject, inputs, risk and prerequisites. Dependent actions wait for fresh results. Unrelated completed and running actions keep their receipts. A new plan version keeps the original time and spending limits.
+
+| Diagnosis | Recovery decision for evidence submitted through the Java API |
+| --- | --- |
+| Implementation error | Propose Developer rework against the requirement and rerun tests. |
+| Test defect | Propose a Tester check against the requirement. Changing the acceptance contract still needs task policy approval. |
+| Ambiguous requirement or architecture violation | Wait for review with the Product Owner or Architect recommendation. |
+| Infrastructure error | Allow a budgeted retry on the same plan at lower risk. High risk requires manual handling. |
+| Unknown | Wait for evidence and human review. |
+
+Critical risk always requires review. Automatic method changes apply only to `REPLAN` and `REVALIDATE` at severity `NONE`, `LOW` or `MEDIUM`. Other kinds, including compensation, need review for an implementation or test defect. The recovery policy checks the candidate again. Repetition, similarity and loop checks can pause the branch. Exhausting the replan budget escalates the plan.
+
+**Try the task integration** using the project, workflow and budget from [adaptive recovery](#adaptive-recovery). With the default test vector mock or a [configured vector store](#postgresql-strategy-vectors), the first dispatch below records the failed test and prepares version 2. The second dispatch runs the normal task policy, Developer and Tester. No separate call to `revise` is needed.
+
+```java
+flow.create("total", 90, 10, true);
+control.attach(backend, "total");
+var task = domain.TaskIds.from("total");
+var planId = java.util.UUID.randomUUID();
+var action = new recovery.planning.RecoveryPlan.Action(task,
+        recovery.planning.RecoveryPlan.Kind.REPLAN, task, java.util.Set.of(),
+        recovery.Impact.Severity.LOW, "requirement-v1");
+control.write(planId, j -> control.planner(j).plan(planId, budget, java.util.List.of(action)));
+var revised = flow.dispatchTask(project, planId, task);
+if (revised.ready(java.time.Instant.now()).contains(revised.actions().get(task))) {
+    var completed = flow.dispatchTask(project, planId, task);
+}
+```
+
+**For custom handlers**, return `RecoveryCoordinator.Result.failed(context, evidenceReferences)` with a `FailureContext` from `dispatch`, `parallel` or a hybrid `step`. The runtime classifies it and chooses a route. The handler implements the selected strategy on the next dispatch. A preclassified `new Result(failureType, evidence)` retains the explicit strategy selection path through `hybrid().revise(...)`. Plain CLI tasks have no recovery plan and continue to use the single-task policy.
+
+The recovery journal commits the receipt, failure memory, route and any revision together. Inspect `control.read().all(RecoveryPlanner.FailureRoute.class)` for the diagnosis, affected IDs, versions and outcome. Replaying the same delivery returns the current plan. Task events and external calls have separate commit boundaries. If a worker stops after a tool call, reconcile its result before recording the outstanding delivery.
+
+### Hybrid planning and attempt history
+
+The CLI uses the deterministic [SDLC planner](agent-runtime/planner/SdlcPlanner.java). For versioned recovery plans, use `control.hybrid()` to access the [hybrid planner](agent-runtime/planner/HybridPlanner.java). The following patterns work together.
+
+| Approach | Role in the Java API |
+| --- | --- |
+| [Hierarchical planning](https://cdn.aaai.org/AIPS/2002/AIPS02-014.pdf) | Traverse the registered project, workflows and tasks. A host-provided decomposition function turns eligible tasks into actions. |
+| [Plan-and-Execute](https://www.langchain.com/blog/planning-agents) | Validate and persist the action DAG before claiming work. Independent branches can run in parallel. |
+| [ReAct](https://arxiv.org/abs/2210.03629) | Each call to `step` lets the host select one ready action using prior observations, act once and inspect the updated result. |
+| [Reflection](https://arxiv.org/abs/2303.17651) | Inspect evidence, recurring failure signatures and actions requiring alternatives. The host or a model supplies the critique and the proposed change. |
+| [Dynamic replanning](https://new.aaai.org/Papers/ICAPS/2006/ICAPS06-022.pdf) | Route evidence automatically or use `revise` for explicit alternatives. Retain unaffected receipts and spent budgets. |
+
+The first claim starts a [PlanAttempt](agent-runtime/recovery/planning/PlanAttempt.java). The recovery journal commits attempt updates alongside action receipts. Read the history with `control.hybrid().observe(planId).reflection().attempts()`. Use a stable strategy name such as `Kafka + Saga` and supply relevant input revisions. Older actions default to their action kind.
+
+The [fingerprints](agent-runtime/recovery/planning/PlanFingerprints.java) ignore plan versions, generated action IDs and collection order. The strategy hash captures action kinds, normalized strategy names, subjects and dependencies. The context hash includes subjects, input revisions, severity and dependency structure. Failure signatures normalize diagnostic text, UUIDs and UTC timestamps while preserving error codes. Supply evidence references separately through the three-argument `RecoveryCoordinator.Result` constructor.
+
+Within a plan, a previous `FAILED` attempt blocks a new version with the same strategy and context. A different input revision or approach can be considered again. Transient infrastructure retries remain subject to the existing budget.
+
+### Strategy similarity, failure memory and loop detection
+
+The recovery planner checks individual actions as well as whole plans. Changing an action ID or revising an unrelated branch cannot hide a previously failed approach.
+
+| Mechanism | Behavior |
+| --- | --- |
+| [Hybrid semantic matching](agent-runtime/recovery/planning/SemanticStrategySimilarity.java) | Compare structurally relevant failures using normalized text, token overlap and cosine similarity. An exact repeat can be blocked. A high similarity score requests review without declaring equivalence. |
+| [Failure memory](agent-runtime/recovery/planning/FailureMemory.java) | The journal retains each action delivery, strategy, normalized failure signature, evidence references and outcome signal. Matching stays within one plan and considers the subject, action kind, input revision, severity and upstream dependencies. The model adapter can consume these records when proposing changes. |
+| [Loop detection](agent-runtime/recovery/planning/LoopDetector.java) | Three identical failure signatures or two consecutive repetitions of a sequence such as A–B–A–B put the affected action into `WAITING_FOR_HUMAN`. Independent branches stay eligible. |
+
+Only implementation errors and test defects count toward these loops. Infrastructure retries remain visible in memory and consume budget. Successful action results and explicit human retry or completion decisions reset the local streak. Earlier journal entries remain available for audit. Plans created before action memory was introduced retain their existing whole-plan history.
+
+```java
+var reflection = control.hybrid().observe(planId).reflection();
+var observations = reflection.memory();
+var waitingForReview = reflection.activeLoops(); // action ID to loop signal
+```
+
+### PostgreSQL strategy vectors
+
+Apply [strategy-embeddings.sql](scripts/strategy-embeddings.sql) once to a PostgreSQL server with [pgvector](https://github.com/pgvector/pgvector) available. The local CLI demo and the default test suite do not require the extension. The production [PostgresEmbeddings](agent-runtime/state/PostgresEmbeddings.java) adapter requires it for recovery planning. `PostgreSqlEventStore(connection)` uses the same connection for vectors by default. Pass a separate `new PostgresEmbeddings(vectorConnection)` as the second argument to use a dedicated database. The caller owns both connections.
+
+The bundled quantized MiniLM model generates 384-dimensional vectors locally. On Windows use a JDK 21 build with Microsoft Visual C++ runtime 14.40 or later, as described in the [LangChain4j ONNX guide](https://docs.langchain4j.dev/integrations/embedding-models/in-process/). Each row is keyed by project, model revision and SHA-256 of the normalized strategy. The cache is separate from the recovery journal. The adapter embeds missing strategies on demand and compares only eligible candidates using the pgvector cosine distance operator.
+
+The default review policy uses 85% cosine similarity and 15% token overlap. A combined score of at least 0.72 or cosine similarity of at least 0.85 places the action in `WAITING_FOR_HUMAN`. These starting thresholds are configurable through `RecoveryPlanner.Policy.requiresReview`. The journal stores the matched delivery and both scores. Use the human review API with `RETRY` to authorize the proposed method after review.
+
 ### Recovery actions and effect receipts
 
 [RecoveryPlanner](agent-runtime/recovery/planning/RecoveryPlanner.java) validates a DAG of required actions plus optional model additions. The default model contributes no actions. Supply a model adapter and an action policy to the coordinator constructor for custom planning. The default policy leaves reexecution and resume to explicit host commands. [ReplanningEngine](agent-runtime/recovery/planning/ReplanningEngine.java) preserves identical subgraphs, retains spent budgets and refuses to replace running work without reconciliation.
@@ -592,7 +773,7 @@ On first access, the runtime migrates the previous `agent_events` table and init
 | Area | Current capability | Remaining work |
 | --- | --- | --- |
 | Agents and execution | Four deterministic Java agents run the calculation, detect a failed assertion and complete a correction. | Connect an LLM, generate source changes, integrate with Git and run an external project's test suite. |
-| Failure diagnosis and planning | Evidence rules cover six failure types. The demo exercises automatic Developer rework. | Extend diagnosis and planning beyond the calculation scenario. |
+| Failure diagnosis and planning | Evidence rules cover six outcomes. Linked failures can revise one recovery branch automatically. | Generalize evidence collection and strategy generation beyond the built-in Developer and Tester alternatives. |
 | Governance and impact | Role permissions and retry limits govern task proposals. The [impact policy](agent-runtime/recovery/Impact.java) scores recovery risks, escalates immediately and delays severity reductions. A critical suspension requires human approval even after severity falls. | Connect reviewer authentication and an approval interface. General task proposal risk scoring remains separate from recovery scoring. |
 | State and execution | PostgreSQL replay restores task progress and recovery records. Reservations, leases and fencing protect result publication. | External services must enforce preconditions and idempotency keys and provide evidence for reconciliation. |
 | Context and negotiation | Agents exchange persistent, bounded messages. The runtime checks tracked dependencies and identifies participants for selective renegotiation. | The host must register external dependencies, coordinate messages and apply accepted replacements. Fully automatic renegotiation remains partial. |
@@ -600,7 +781,13 @@ On first access, the runtime migrates the previous `agent_events` table and init
 
 ## Verification
 
-The latest recorded Maven run passed **100 tests** with zero failures, errors or skips. The separate restart check also passed.
+The default suite injects a [mock strategy vector store](src/test/java/recovery/MockStrategyVectorStore.java). Other PostgreSQL tests still use the embedded server. Run the separate [pgvector integration test](src/test/java/state/PgVectorIT.java) with Docker available. Testcontainers starts a disposable `pgvector/pgvector:pg18` instance and checks the schema, deduplication, project isolation and cosine scores across two connections.
+
+```powershell
+mvn "-Dtest=PgVectorIT" test
+```
+
+The latest recorded Maven run passed **111 tests** with zero failures, errors or skips. The separate restart check also passed.
 
 `mvn clean verify` builds the JAR and tests the normal workflow, policy decisions, dependency invalidation, negotiation rules, budgets, transitive decision invalidation, selective renegotiation, execution guards, provenance, lease transfer, cancellation races, reconciliation, compensation retries, concurrent writers, transaction rollback, schema upgrades, and recovery from every event boundary in the demo.
 

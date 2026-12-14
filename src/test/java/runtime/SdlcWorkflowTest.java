@@ -90,7 +90,7 @@ class SdlcWorkflowTest {
     private PostgreSqlEventStore openStore() throws SQLException {
         var connection = postgres.getPostgresDatabase().getConnection();
         connections.add(connection);
-        return new PostgreSqlEventStore(connection);
+        return new PostgreSqlEventStore(connection, new recovery.MockStrategyVectorStore());
     }
 
     @AfterEach
@@ -98,6 +98,29 @@ class SdlcWorkflowTest {
         for (var connection : connections) {
             connection.close();
         }
+    }
+
+    @Test
+    void classifiedBranchAndEvidenceSurvivePostgresReconnect() throws Exception {
+        var project = UUID.randomUUID();
+        var id = UUID.randomUUID();
+        var key = UUID.randomUUID();
+        var control = new SdlcWorkflow(openStore()).recovery(project);
+        var budget = new recovery.planning.RecoveryBudget(4, 2, 1, 0, java.time.Duration.ofMinutes(5));
+        var action = new recovery.planning.RecoveryPlan.Action(key, recovery.planning.RecoveryPlan.Kind.REPLAN,
+                UUID.randomUUID(), Set.of(), recovery.Impact.Severity.LOW, "v1");
+        control.write(id, j -> control.planner(j).plan(id, budget, List.of(action)));
+        var context = new FailureContext(100, 90, List.of("Requirement specifies 100",
+                "Architecture supports 100", "Implementation returns 90"));
+        var result = recovery.RecoveryCoordinator.Result.failed(context, List.of("assertion/1"));
+        var revised = control.dispatch(id, key, a -> result);
+        var fresh = new SdlcWorkflow(openStore()).recovery(project);
+        var journal = fresh.read();
+        var route = journal.all(recovery.planning.RecoveryPlanner.FailureRoute.class).findFirst().orElseThrow();
+        assertEquals(2, route.toVersion());
+        assertEquals("Developer", route.diagnosis().recommendedAgent());
+        assertEquals(List.of("assertion/1"), new recovery.planning.FailureMemory(journal).history(id).getFirst().evidence());
+        assertEquals(revised, fresh.record(id, key, route.deliveryId(), result));
     }
 
     @Test
@@ -142,6 +165,19 @@ class SdlcWorkflowTest {
         var plan = restarted.recovery(project).read().require(incident.plan(),recovery.planning.RecoveryPlan.class);
         assertEquals(budget,plan.budget());
         assertEquals(1,plan.ready(Instant.now()).size());
+        var key = plan.ready(Instant.now()).getFirst().id();
+        coordinator.dispatch(plan.id(),key,a -> new recovery.RecoveryCoordinator.Result(
+                classifier.FailureType.IMPLEMENTATION_ERROR,"invalid contract",List.of("artifact:test-report")));
+        var fresh = new SdlcWorkflow(openStore()).recovery(project);
+        var attempt = fresh.hybrid().observe(plan.id()).reflection().attempts().getFirst();
+        assertEquals(recovery.planning.AttemptOutcome.FAILED,attempt.outcome());
+        assertEquals(List.of("artifact:test-report"),attempt.evidenceReferences());
+        var remembered = fresh.hybrid().observe(plan.id()).reflection().memory().getFirst();
+        assertEquals(attempt.failureSignature(),remembered.signature());
+        assertEquals(attempt.evidenceReferences(),remembered.evidence());
+        assertEquals(key,remembered.actionId());
+        assertThrows(recovery.planning.RepeatedStrategyException.class, () -> fresh.write(cause,
+                journal -> fresh.planner(journal).plan(plan.id(),budget,List.copyOf(plan.actions().values()))));
     }
 
     @Test
